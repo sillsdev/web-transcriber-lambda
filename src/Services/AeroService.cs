@@ -402,7 +402,7 @@ public class AeroService(
         payload["target"] = targetObj;
 
         payload["s3_upload"] = true;
-        payload["model"] = "SeedVC";
+        payload["model"] = "seed_vc"; //freevc,playdiffusion,seed_vc
         string json = payload.ToString(Formatting.None);
         using StringContent content = new(json, System.Text.Encoding.UTF8, "application/json");
         return await GetResult($"{Domain}/{VOICE_CONVERSION}", content, "task_id");
