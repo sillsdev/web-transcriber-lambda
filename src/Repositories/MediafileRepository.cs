@@ -310,12 +310,28 @@ namespace SIL.Transcriber.Repositories
             }
             return $"{bibleId}/{fileName}";
         }
-        private string PublishGraphic(Mediafile m, Passage? passage)
+        private Graphic? LatestGraphic(string resourceType, int resourceId, int? organizationId = null)
+        {
+            return dbContext.Graphics
+                .Where(g => g.ResourceId == resourceId && g.ResourceType == resourceType && !g.Archived
+                            && (organizationId == null || g.OrganizationId == organizationId))
+                .OrderByDescending(g => g.Id)
+                .FirstOrDefault();
+        }
+        private string PublishGraphic(Mediafile m, Passage? passage, Sharedresource? sr, Plan plan)
         {
             Graphic? graphic = null;
             if (m.PassageId != null)
             {
                 graphic = dbContext.Graphics.Where(g => g.ResourceId == m.PassageId && g.ResourceType == "passage" && !g.Archived).OrderByDescending(g => g.Id).FirstOrDefault();
+                // Notes: own graphic, then the source passage's graphic (pointer notes), then the note category's graphic, then the section's.
+                // sr is either this note's source (sr.PassageId == passage.Id) or the shared note it points to.
+                bool isNote = passage?.Passagetype?.IsNote() ?? false;
+                if (graphic == null && isNote && sr?.PassageId != null && sr.PassageId != m.PassageId)
+                    graphic = LatestGraphic("passage", sr.PassageId.Value);
+                if (graphic == null && isNote && sr?.ArtifactCategoryId != null)
+                    graphic = LatestGraphic("category", sr.ArtifactCategoryId.Value, plan.Project?.OrganizationId)
+                              ?? LatestGraphic("category", sr.ArtifactCategoryId.Value);
                 if (graphic == null)
                 {
                     int sectionId = passage?.SectionId ?? 0;
@@ -328,9 +344,150 @@ namespace SIL.Transcriber.Repositories
                 if (s != null)
                     graphic = dbContext.Graphics.Where(g => g.ResourceId == s.Id && g.ResourceType == "section" && !g.Archived).OrderByDescending(g => g.Id).FirstOrDefault();
             }
+            return GraphicContent(graphic);
+        }
+        private static string GraphicContent(Graphic? graphic)
+        {
             dynamic? json = JsonConvert.DeserializeObject(graphic?.Info ?? "{}");
             return json?["512"]?["content"] ?? "";
         }
+
+        #region Chapter audio
+        private const double CHAPTER_GAP_SECONDS = 0.5;
+
+        private static bool PublishesToAkuo(string? publishTo) =>
+            publishTo != null && (publishTo.Contains("Public") || publishTo.Contains("Beta") || publishTo.Contains("OBTHelps"));
+
+        // Chapter-number rows store their chapter in the reference: "CHNUM|12" (sheet) or "CHNUM 12" (PTF / online save).
+        private static int? ChnumChapter(Passage p)
+        {
+            string reference = p.Reference ?? "";
+            string[] pipe = reference.Split('|');
+            if (pipe.Length > 1 && int.TryParse(pipe[1].Trim(), out int ch) && ch > 0)
+                return ch;
+            System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(reference, @"^CHNUM\s+(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return match.Success ? int.Parse(match.Groups[1].Value) : p.StartChapter;
+        }
+
+        private string PassageLabel(Passage p) =>
+            !string.IsNullOrEmpty(p.Reference) ? $"{p.Book} {p.Reference}" : $"{p.Book} {p.StartChapter}:{p.StartVerse}-{p.EndChapter}:{p.EndVerse}";
+
+        /// <summary>
+        /// Stitch the ready-to-share audio of every passage in a chapter into one new "chapter" mediafile.
+        /// Passages that cross chapters belong to the chapter holding most of their verses (Passage.DestinationChapter),
+        /// and are never split. Chapter-number (CHNUM) audio is included when ready, but is never required.
+        /// Without force, every scripture passage in the chapter must have ready-to-share audio.
+        /// </summary>
+        public async Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force)
+        {
+            book = book.Trim().ToUpperInvariant();
+            if (!PlanRepository.UsersPlans(dbContext.Plans).Any(p => p.Id == planId))
+                throw new ChapterAudioException($"Plan {planId} not found", 404);
+            Plan plan = PlanRepository.GetWithProject(planId) ?? throw new ChapterAudioException($"Plan {planId} not found", 404);
+            Artifacttype chapterType = dbContext.Artifacttypes.FirstOrDefault(a => a.Typename == "chapter" && !a.Archived)
+                ?? throw new ChapterAudioException("The chapter artifact type does not exist", 500);
+
+            List<Passage> candidates = [.. dbContext.PassagesData
+                .Where(p => !p.Archived && p.Section != null && !p.Section.Archived && p.Section.PlanId == planId && p.Book == book)
+                .Where(p => (p.PassagetypeId == null && (p.StartChapter == chapter || p.EndChapter == chapter))
+                            || (p.Passagetype != null && p.Passagetype.Abbrev == "CHNUM"))];
+
+            List<Passage> passages = [.. candidates
+                .Where(p => p.PassagetypeId == null ? p.DestinationChapter() == chapter : ChnumChapter(p) == chapter)
+                .OrderBy(p => p.Section?.Sequencenum)
+                .ThenBy(p => p.Sequencenum)];
+            if (!passages.Any(p => p.PassagetypeId == null))
+                throw new ChapterAudioException($"No passages for {book} {chapter} in this plan", 404);
+
+            List<int> passageIds = [.. passages.Select(p => p.Id)];
+            Dictionary<int, Mediafile> shared = dbContext.Mediafiles
+                .Where(m => m.PassageId != null && passageIds.Contains(m.PassageId.Value)
+                            && m.ReadyToShare && !m.Archived && m.ArtifactTypeId == null
+                            && m.S3File != null && m.S3File != "")
+                .AsEnumerable()
+                .GroupBy(m => m.PassageId!.Value)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(m => m.VersionNumber ?? 0).First());
+
+            List<string> missing = [.. passages
+                .Where(p => p.PassagetypeId == null && !shared.ContainsKey(p.Id))
+                .Select(PassageLabel)];
+            if (missing.Count > 0 && !force)
+                throw new ChapterAudioException($"{missing.Count} passage(s) in {book} {chapter} have no ready to share audio", 400, missing);
+
+            List<(Passage passage, Mediafile media)> included = [.. passages
+                .Where(p => shared.ContainsKey(p.Id))
+                .Select(p => (p, shared[p.Id]))];
+            if (!included.Any(i => i.passage.PassagetypeId == null))
+                throw new ChapterAudioException($"No passages in {book} {chapter} have ready to share audio", 400, missing);
+
+            string planFolder = PlanRepository.DirectoryName(plan);
+            List<string> inputKeys = [.. included.Select(i => $"{i.media.S3Folder?.TrimEnd('/') ?? planFolder}/{i.media.S3File}")];
+
+            string topic = $"{book} {chapter}";
+            int version = (dbContext.Mediafiles
+                .Where(m => m.PlanId == planId && m.ArtifactTypeId == chapterType.Id && m.Topic == topic)
+                .Max(m => m.VersionNumber) ?? 0) + 1;
+            string s3File = $"{book}_c{chapter:000}_chapter_v{version}{PUBLISHED_EXTENSION}";
+            List<Mediafile> scriptureMedia = [.. included.Where(i => i.passage.PassagetypeId == null).Select(i => i.media)];
+            List<string> performers = [.. scriptureMedia.Select(m => m.PerformedBy ?? "").Where(s => s != "").Distinct()];
+
+            // Publish the chapter (public file in the published bucket) only when no scripture passage is missing.
+            Bible? bible = PlanRepository.Bible(plan);
+            bool publish = bible != null && missing.Count == 0;
+            string title = $"{book}_c{chapter:000}";
+            string? publishKey = publish ? PublishFilename(title, bible!.BibleId) : null;
+
+            Mediafile chapterMedia = new()
+            {
+                PlanId = planId,
+                ArtifactTypeId = chapterType.Id,
+                VersionNumber = version,
+                Topic = topic,
+                OriginalFile = s3File,
+                S3File = s3File,
+                ContentType = "audio/mpeg",
+                Languagebcp47 = scriptureMedia[0].Languagebcp47,
+                PerformedBy = performers.Count == 1 ? performers[0] : null,
+                ReadyToShare = publish,
+                PublishTo = !publish ? "{}"
+                    : scriptureMedia.Select(m => m.PublishTo).FirstOrDefault(PublishesToAkuo) ?? "{\"Public\": \"true\"}",
+                PublishedAs = publishKey,
+                LastModifiedOrigin = "chapter",
+            };
+            dbContext.Mediafiles.Add(chapterMedia);
+            await dbContext.SaveChangesAsync();
+
+            Passage first = included.First(i => i.passage.PassagetypeId == null).passage;
+            var msg = new
+            {
+                type = "chapter",
+                id = chapterMedia.Id,
+                inputKeys,
+                outputKey = $"{planFolder}/{s3File}",
+                gapSeconds = CHAPTER_GAP_SECONDS,
+                publish = publish ? new
+                {
+                    outputKey = publishKey,
+                    tags = new
+                    {
+                        title,
+                        artist = chapterMedia.PerformedBy ?? "",
+                        album = bible!.BibleName,
+                        // chapter cover: the first passage's section graphic, then that passage's own graphic
+                        cover = GraphicContent(LatestGraphic("section", first.SectionId) ?? LatestGraphic("passage", first.Id)),
+                    }
+                } : null,
+            };
+            string sendResult = SQSservice.SendMessage(GetVarOrThrow("SIL_TR_PUBLISH_QUEUE"), JsonConvert.SerializeObject(msg), "chapter", $"chapter{chapterMedia.Id}");
+            if (sendResult == "error")
+            {
+                dbContext.Mediafiles.Remove(chapterMedia);
+                await dbContext.SaveChangesAsync();
+                throw new ChapterAudioException("Failed to queue chapter audio", 500);
+            }
+            return new ChapterAudioResult(chapterMedia, missing, publish, included.Count);
+        }
+        #endregion
 
         private Sharedresource? GetSharedResource(Passage p)
         {
@@ -402,7 +559,7 @@ namespace SIL.Transcriber.Repositories
                 title = title,
                 artist = m.PerformedBy ?? "",
                 album = bible.BibleName,
-                cover = PublishGraphic(m, passage),
+                cover = PublishGraphic(m, passage, sr, plan),
             };
             // Build the mediafile message as specified
             var mediaMsg = new
@@ -514,5 +671,16 @@ namespace SIL.Transcriber.Repositories
                                                Message = S3service.SignedUrlForGet(m.S3File ?? "", m.S3Folder ?? PlanRepository.DirectoryName(m.PlanId), m.ContentType ?? "").Message
                                            });
         }
+    }
+}
+
+namespace SIL.Transcriber.Repositories
+{
+    public record ChapterAudioResult(Models.Mediafile Mediafile, List<string> Missing, bool Published, int IncludedCount);
+
+    public class ChapterAudioException(string message, int statusCode, List<string>? missing = null) : Exception(message)
+    {
+        public int StatusCode { get; } = statusCode;
+        public List<string> Missing { get; } = missing ?? [];
     }
 }

@@ -138,6 +138,32 @@ namespace SIL.Transcriber.Controllers
             }
         }
 
+        // Stitch the ready-to-share audio of every passage in a chapter into a new "chapter" mediafile.
+        // Without force, fails (400, with the list of missing passages) unless every passage is ready to share.
+        // The mediafile is created now; the file is built asynchronously (apmPublish -> apm-ffmpeg).
+        [HttpPost("chapter/{planId}/{book}/{chapter}")]
+        public async Task<IActionResult> ChapterAudioAsync([FromRoute] int planId, [FromRoute] string book, [FromRoute] int chapter, [FromQuery] bool force = false)
+        {
+            try
+            {
+                Repositories.ChapterAudioResult result = await _service.QueueChapterAudio(planId, book, chapter, force);
+                return Ok(new
+                {
+                    id = result.Mediafile.Id,
+                    s3File = result.Mediafile.S3File,
+                    versionNumber = result.Mediafile.VersionNumber,
+                    included = result.IncludedCount,
+                    published = result.Published,
+                    publishedAs = result.Mediafile.PublishedAs,
+                    missing = result.Missing,
+                });
+            }
+            catch (Repositories.ChapterAudioException ex)
+            {
+                return StatusCode(ex.StatusCode, new { message = ex.Message, missing = ex.Missing });
+            }
+        }
+
         [AllowAnonymous]
         [HttpPatch("{id}/fileinfo/{filesize}/{duration}")]
         public async Task<IActionResult> UpdateFileInformationAsync(
