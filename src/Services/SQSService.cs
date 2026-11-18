@@ -152,33 +152,38 @@ namespace SIL.Transcriber.Services
 
             return SendMessage(url, JsonConvert.SerializeObject(body), $"{projectId}_{start}_{DateTime.Now.Millisecond}", projectId.ToString());
         }
+        // Allow the caller to provide either a full queue URL, a queue name, or an ARN.
+        // Resolve to a full QueueUrl when needed so the AmazonSQS client always gets a valid URI.
+        public string ResolveQueueUrl(string url)
+        {
+            string finalQueueUrl = url ?? string.Empty;
+            if (!finalQueueUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            {
+                // If an ARN was provided (arn:aws:sqs:region:acct:queue-name) or a path-like value,
+                // extract the queue name (the last segment) and resolve the URL from SQS.
+                string queueName = finalQueueUrl;
+                if (queueName.StartsWith("arn:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] parts = queueName.Split(':');
+                    if (parts.Length > 0)
+                        queueName = parts[^1];
+                }
+                if (queueName.Contains('/'))
+                {
+                    string[] segs = queueName.Split('/');
+                    queueName = segs[^1];
+                }
+
+                GetQueueUrlResponse getQueueUrlResp = _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName }).Result;
+                finalQueueUrl = getQueueUrlResp.QueueUrl;
+            }
+            return finalQueueUrl;
+        }
         public string SendMessage(string url, string body, string? deDup, string? groupId)
         {
             try
             {
-                // Allow the caller to provide either a full queue URL, a queue name, or an ARN.
-                // Resolve to a full QueueUrl when needed so the AmazonSQS client always gets a valid URI.
-                string finalQueueUrl = url ?? string.Empty;
-                if (!finalQueueUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    // If an ARN was provided (arn:aws:sqs:region:acct:queue-name) or a path-like value,
-                    // extract the queue name (the last segment) and resolve the URL from SQS.
-                    string queueName = finalQueueUrl;
-                    if (queueName.StartsWith("arn:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string[] parts = queueName.Split(':');
-                        if (parts.Length > 0)
-                            queueName = parts[^1];
-                    }
-                    if (queueName.Contains('/'))
-                    {
-                        string[] segs = queueName.Split('/');
-                        queueName = segs[^1];
-                    }
-
-                    GetQueueUrlResponse getQueueUrlResp = _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName }).Result;
-                    finalQueueUrl = getQueueUrlResp.QueueUrl;
-                }
+                string finalQueueUrl = ResolveQueueUrl(url);
 
                 SendMessageRequest sendMessageRequest = new ()
                 {

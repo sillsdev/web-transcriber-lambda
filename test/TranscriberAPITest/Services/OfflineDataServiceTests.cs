@@ -1864,6 +1864,7 @@ public class OfflineDataServiceTests
         public string SendBBGeneralMessage(string filesetId, string? codec, string book, int chapter, int planId, string lang, string desc, int artifactTypeId, int? artifactCategoryId, string token) => string.Empty;
         public string SendExportMessage(int projectId, string folder, string ptfFile, int start) => string.Empty;
         public string SendMessage(string url, string body, string? deDup, string? groupId) => string.Empty;
+        public string ResolveQueueUrl(string url) => url;
     }
 
     private sealed class FakeS3Service : IS3Service

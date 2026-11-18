@@ -31,5 +31,6 @@
                                   string token);
         public string SendExportMessage(int projectId, string folder, string ptfFile, int start);
         public string SendMessage(string url, string body, string? deDup, string? groupId);
+        public string ResolveQueueUrl(string url);
     }
 }

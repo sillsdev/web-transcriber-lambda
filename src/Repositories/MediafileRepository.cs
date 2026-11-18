@@ -3,6 +3,7 @@ using JsonApiDotNetCore.Queries;
 using JsonApiDotNetCore.Resources;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
 using SIL.Transcriber.Services;
@@ -353,7 +354,44 @@ namespace SIL.Transcriber.Repositories
         }
 
         #region Chapter audio
+        // Total silence wanted between passages. apm-ffmpeg measures the silence already at the end of one
+        // passage and the start of the next, and only pads the difference.
         private const double CHAPTER_GAP_SECONDS = 0.5;
+
+        // The verse timings Mark Verses saved on a passage's media:
+        // Segments = [{ name: "Verse", regionInfo: "{ params: {...}, regions: [{ start, end, label }] }" }, ...]
+        // regionInfo and regions may each be a JSON string or an object.
+        private static (JToken? Params, JArray? Regions) VerseRegions(string? segments)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(segments) || JToken.Parse(segments) is not JArray all)
+                    return (null, null);
+                JToken? regionInfo = all.FirstOrDefault(s => s is JObject o && o["name"]?.ToString() == "Verse")?["regionInfo"];
+                if (regionInfo?.Type == JTokenType.String)
+                    regionInfo = JToken.Parse(regionInfo.ToString());
+                if (regionInfo is not JObject ri)
+                    return (null, null);
+                JToken? regions = ri["regions"];
+                if (regions?.Type == JTokenType.String)
+                    regions = JToken.Parse(regions.ToString());
+                return (ri["params"], regions is JArray r && r.Count > 0 ? r : null);
+            }
+            catch (JsonException)
+            {
+                return (null, null);
+            }
+        }
+
+        // Region label for a passage with no verse timings, in Mark Verses style: "1:1", "1:1-5" or "1:28-2:3".
+        private static string VerseRangeLabel(Passage p)
+        {
+            if (p.StartChapter != p.EndChapter && p.EndChapter != null)
+                return $"{p.StartChapter}:{p.StartVerse}-{p.EndChapter}:{p.EndVerse}";
+            return p.StartVerse == p.EndVerse || p.EndVerse == null
+                ? $"{p.StartChapter}:{p.StartVerse}"
+                : $"{p.StartChapter}:{p.StartVerse}-{p.EndVerse}";
+        }
 
         private static bool PublishesToAkuo(string? publishTo) =>
             publishTo != null && (publishTo.Contains("Public") || publishTo.Contains("Beta") || publishTo.Contains("OBTHelps"));
@@ -437,6 +475,18 @@ namespace SIL.Transcriber.Repositories
             string title = $"{book}_c{chapter:000}";
             string? publishKey = publish ? PublishFilename(title, bible!.BibleId) : null;
 
+            // resolve the queue before creating anything, so a bad queue setting leaves no orphan mediafile
+            string queue = GetVarOrThrow("SIL_TR_PUBLISH_QUEUE");
+            string resultQueueUrl;
+            try
+            {
+                resultQueueUrl = SQSservice.ResolveQueueUrl(queue);
+            }
+            catch (Exception ex)
+            {
+                throw new ChapterAudioException($"Publish queue not found: {ex.Message}", 500);
+            }
+
             Mediafile chapterMedia = new()
             {
                 PlanId = planId,
@@ -458,6 +508,22 @@ namespace SIL.Transcriber.Repositories
             await dbContext.SaveChangesAsync();
 
             Passage first = included.First(i => i.passage.PassagetypeId == null).passage;
+
+            // Verse timings for each input, in order. apm-ffmpeg shifts them to where each passage lands in the
+            // chapter. A scripture passage with no verse timings gets one region covering the whole passage;
+            // chapter-number audio gets none.
+            JToken? timingParams = null;
+            var passageTimings = included.Select(i =>
+            {
+                (JToken? regionParams, JArray? regions) = VerseRegions(i.media.Segments);
+                timingParams ??= regionParams;
+                return new
+                {
+                    regions,
+                    label = regions == null && i.passage.PassagetypeId == null ? VerseRangeLabel(i.passage) : null,
+                };
+            }).ToList();
+
             var msg = new
             {
                 type = "chapter",
@@ -465,6 +531,9 @@ namespace SIL.Transcriber.Repositories
                 inputKeys,
                 outputKey = $"{planFolder}/{s3File}",
                 gapSeconds = CHAPTER_GAP_SECONDS,
+                timing = new { @params = timingParams, passages = passageTimings },
+                // apm-ffmpeg sends the chapter's verse timings back here (type "chapterSegments") for apmPublish to save
+                resultQueueUrl,
                 publish = publish ? new
                 {
                     outputKey = publishKey,
@@ -478,7 +547,7 @@ namespace SIL.Transcriber.Repositories
                     }
                 } : null,
             };
-            string sendResult = SQSservice.SendMessage(GetVarOrThrow("SIL_TR_PUBLISH_QUEUE"), JsonConvert.SerializeObject(msg), "chapter", $"chapter{chapterMedia.Id}");
+            string sendResult = SQSservice.SendMessage(queue, JsonConvert.SerializeObject(msg), "chapter", $"chapter{chapterMedia.Id}");
             if (sendResult == "error")
             {
                 dbContext.Mediafiles.Remove(chapterMedia);
