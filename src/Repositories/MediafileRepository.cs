@@ -448,7 +448,7 @@ namespace SIL.Transcriber.Repositories
                 ContentType = "audio/mpeg",
                 Languagebcp47 = scriptureMedia[0].Languagebcp47,
                 PerformedBy = performers.Count == 1 ? performers[0] : null,
-                ReadyToShare = publish,
+                ReadyToShare = missing.Count == 0,
                 PublishTo = !publish ? "{}"
                     : scriptureMedia.Select(m => m.PublishTo).FirstOrDefault(PublishesToAkuo) ?? "{\"Public\": \"true\"}",
                 PublishedAs = publishKey,
