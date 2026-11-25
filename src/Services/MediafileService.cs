@@ -362,6 +362,15 @@ namespace SIL.Transcriber.Services
             CancellationToken cancellationToken
         )
         {
+            //idempotent on OfflineId: a client retrying a POST whose response was lost
+            //gets the row it already created (same rule as the ITF import in OfflineDataService)
+            Mediafile? existing = FindByOfflineId(resource.OfflineId);
+            if (existing != null)
+            {
+                if (!existing.ContentType?.StartsWith("text") ?? true)
+                    existing.AudioUrl = GetAudioUrl(existing);
+                return existing;
+            }
             //do this here because we know how to do it here...
             //but then capture it in the repository before it gets lost
             if (!resource.ContentType?.StartsWith("text") ?? true)
@@ -379,6 +388,12 @@ namespace SIL.Transcriber.Services
                 resource.AudioUrl = GetAudioUrl(resource);
             }
             return await base.CreateAsync(resource, cancellationToken);
+        }
+        private Mediafile? FindByOfflineId(string? offlineId)
+        {
+            return string.IsNullOrEmpty(offlineId)
+                ? null
+                : MyRepository.Get().FirstOrDefault(x => x.OfflineId == offlineId && !x.Archived); //bypass user check
         }
         public List<Mediafile> GetIPMedia(IQueryable<Organization> orgs)
         {
