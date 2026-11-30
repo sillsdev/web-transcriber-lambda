@@ -2574,7 +2574,8 @@ namespace SIL.Transcriber.Services
                 else
                 {
                     //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    mediafile = dbContext.Mediafiles.FirstOrDefault(x => x.OfflineId == m.OfflineId && !x.Archived);
+                    //scoped to the plan: project copy reuses OfflineId (source row id) in each copied plan
+                    mediafile = dbContext.Mediafiles.FirstOrDefault(x => x.PlanId == m.PlanId && x.OfflineId == m.OfflineId && !x.Archived);
                     if (mediafile == null)
                     {
                         if (!Convert.ToBoolean(m.VersionNumber))

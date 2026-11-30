@@ -150,38 +150,6 @@ namespace SIL.Transcriber.Controllers
             return mf != null ? Ok(mf) : NotFound();
         }
 
-        [HttpGet("{id}/noiseremoval")]
-        public async Task<IActionResult> NoiseRemovalAsync([FromRoute] int id)
-        {
-            Mediafile? mf = await _service.NoiseRemovalAsync(id);
-            return mf != null ? Ok(mf) : NotFound();
-        }
-
-        [HttpGet("{id}/noiseremoval/{taskId}")]
-        public async Task<IActionResult> NoiseRemovalStatusAsync([FromRoute] int id, [FromRoute] string taskId)
-        {
-            Mediafile? mf = await _service.NoiseRemovalStatusAsync(id, taskId);
-            //probably need to have a status or class returned...
-            return Ok(mf);
-        }
-
-        [HttpPost("{id}/voiceconversion")]
-        public async Task<IActionResult> VoiceConversionAsync([FromRoute] int id, [FromBody] FileUrlRequest request)
-        {
-            if (string.IsNullOrEmpty(request.FileUrl))
-            {
-                return BadRequest("File URL is missing.");
-            }
-            Mediafile? mf = await _service.VoiceConversion(id,request.FileUrl );
-            return mf != null ? Ok(mf) : NotFound();
-        }
-
-        [HttpGet("{id}/voiceconversion/{taskId}")]
-        public async Task<IActionResult> VoiceConversionStatusAsync([FromRoute] int id, [FromRoute] string taskId)
-        {
-            Mediafile? mf = await _service.VoiceConversionStatus(id, taskId);
-            return Ok(mf);
-        }
         [HttpPost("{id}/transcription/{iso}/{romanize}")]
         public async Task<IActionResult> TranscriptionAsync([FromRoute] int id, [FromRoute] string iso, [FromRoute] string romanize)
         {

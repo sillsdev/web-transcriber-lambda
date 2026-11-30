@@ -557,6 +557,69 @@ public class OfflineDataServiceTests
         }
     }
 
+    [Fact]
+    public async Task MediafileCreateAsync_RetryWithSameOfflineIdAndPlan_ReturnsExistingRow()
+    {
+        // POST /api/mediafiles is idempotent on (PlanId, OfflineId), like the ITF import rule,
+        // so the web client can safely retry a create whose response was lost.
+        foreach (string name in new[] { "SIL_TR_AERO_DOMAIN", "SIL_TR_AERO_BUCKET" }) //AeroService ctor needs these
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+                Environment.SetEnvironmentVariable(name, "test");
+        await using ServiceProvider provider = BuildServiceProvider($"mediafile-retry-{Guid.NewGuid():N}");
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            dbContext.Plans.AddRange(
+                new Plan { Id = 501, Name = "Plan", Slug = "plan", ProjectId = 1, OwnerId = 1, PlantypeId = 1 },
+                new Plan { Id = 502, Name = "Other", Slug = "other", ProjectId = 1, OwnerId = 1, PlantypeId = 1 });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        async Task<Mediafile?> Create(int planId, string? offlineId = "pending-1")
+        {
+            await using AsyncServiceScope scope = provider.CreateAsyncScope();
+            ResourceType type = scope.ServiceProvider.GetRequiredService<IResourceGraph>().GetResourceType<Mediafile>();
+            JsonApiDotNetCore.Middleware.JsonApiRequest request = (JsonApiDotNetCore.Middleware.JsonApiRequest)scope.ServiceProvider.GetRequiredService<JsonApiDotNetCore.Middleware.IJsonApiRequest>();
+            request.Kind = JsonApiDotNetCore.Middleware.EndpointKind.Primary;
+            request.PrimaryResourceType = type;
+            request.WriteOperation = JsonApiDotNetCore.Middleware.WriteOperationKind.CreateResource;
+            TargetedFields targeted = (TargetedFields)scope.ServiceProvider.GetRequiredService<ITargetedFields>();
+            foreach (string name in new[] { "plan-id", "offline-id", "content-type", "transcription" })
+                targeted.Attributes.Add(type.GetAttributeByPublicName(name));
+            MediafileService service = (MediafileService)scope.ServiceProvider.GetRequiredService<JsonApiDotNetCore.Services.IResourceService<Mediafile, int>>();
+            return await service.CreateAsync(
+                new Mediafile { PlanId = planId, OfflineId = offlineId, ContentType = "text/markdown", Transcription = "note" },
+                TestContext.Current.CancellationToken);
+        }
+
+        Mediafile? first = await Create(501);
+        Mediafile? retry = await Create(501);
+        Mediafile? otherPlan = await Create(502);
+        Assert.NotNull(first);
+        Assert.Equal(first.Id, retry?.Id);
+        Assert.NotEqual(first.Id, otherPlan?.Id);
+
+        // null/empty OfflineId never matches
+        Mediafile? blank1 = await Create(501, "");
+        Mediafile? blank2 = await Create(501, "");
+        Mediafile? null1 = await Create(501, null);
+        Assert.NotEqual(blank1?.Id, blank2?.Id);
+        Assert.NotEqual(blank2?.Id, null1?.Id);
+
+        // an archived row doesn't match
+        await using (AsyncServiceScope archiveScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = archiveScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            dbContext.Mediafiles.Remove(dbContext.Mediafiles.Single(m => m.Id == first.Id)); //soft delete
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+        Mediafile? afterArchive = await Create(501);
+        Assert.NotEqual(first.Id, afterArchive?.Id);
+    }
+
     private static ServiceProvider BuildServiceProvider(string databaseName)
     {
         ServiceCollection services = new();

@@ -74,12 +74,6 @@ namespace SIL.Transcriber.Services
         private readonly ICurrentUserContext CurrentUserContext = currentUserContext;
         private readonly ILoggerFactory LoggerFactory = loggerFactory;
         private readonly IHttpContextAccessor HttpContextAccessor = httpContextAccessor;
-        private class StatusInfo
-        {
-            public Mediafile? mediafile;
-            public string s3File="";
-            public string folder="";
-        }
 
         public Mediafile? GetFromFile(int plan, string s3File)
         {
@@ -362,15 +356,12 @@ namespace SIL.Transcriber.Services
             CancellationToken cancellationToken
         )
         {
-            //idempotent on OfflineId: a client retrying a POST whose response was lost
+            //idempotent on (PlanId, OfflineId): a client retrying a POST whose response was lost
             //gets the row it already created (same rule as the ITF import in OfflineDataService)
-            Mediafile? existing = FindByOfflineId(resource.OfflineId);
+            int planId = resource.Plan?.Id ?? resource.PlanId;
+            Mediafile? existing = FindByOfflineId(planId, resource.OfflineId);
             if (existing != null)
-            {
-                if (!existing.ContentType?.StartsWith("text") ?? true)
-                    existing.AudioUrl = GetAudioUrl(existing);
-                return existing;
-            }
+                return WithFreshAudioUrl(existing);
             //do this here because we know how to do it here...
             //but then capture it in the repository before it gets lost
             if (!resource.ContentType?.StartsWith("text") ?? true)
@@ -387,13 +378,43 @@ namespace SIL.Transcriber.Services
                 }
                 resource.AudioUrl = GetAudioUrl(resource);
             }
-            return await base.CreateAsync(resource, cancellationToken);
+            Mediafile? created = await base.CreateAsync(resource, cancellationToken);
+            //overlapping retries can both miss the check above and both insert.
+            //Tie-break after insert: the lowest live id wins; a later row archives itself and returns the winner.
+            //(If the lower id commits after the higher one already returned, both stay live - rare, and no audio is lost.)
+            if (created != null && !created.Archived)
+            {
+                Mediafile? winner = FindByOfflineId(planId, resource.OfflineId);
+                if (winner != null && winner.Id < created.Id)
+                {
+                    Mediafile? mine = dbContext.Mediafiles.Find(created.Id);
+                    if (mine != null)
+                    {
+                        _ = dbContext.Mediafiles.Remove(mine); //AppDbContext turns this into Archived = true
+                        _ = await dbContext.SaveChangesAsync(cancellationToken);
+                    }
+                    return WithFreshAudioUrl(winner);
+                }
+            }
+            return created;
         }
-        private Mediafile? FindByOfflineId(string? offlineId)
+        //lowest-id live row for (plan, offlineId); null/empty offlineId never matches
+        private Mediafile? FindByOfflineId(int planId, string? offlineId)
         {
+            //Get() is IQueryable, so this runs in sql as a WHERE ... ORDER BY id LIMIT 1 rather than loading every mediafile
             return string.IsNullOrEmpty(offlineId)
                 ? null
-                : MyRepository.Get().FirstOrDefault(x => x.OfflineId == offlineId && !x.Archived); //bypass user check
+                : MyRepository.Get()
+                    .Where(x => x.PlanId == planId && x.OfflineId == offlineId && !x.Archived) //bypass user check
+                    .OrderBy(x => x.Id)
+                    .FirstOrDefault();
+        }
+        //a retrying client likely never uploaded the file, so give it a fresh signed PUT url
+        private Mediafile WithFreshAudioUrl(Mediafile mf)
+        {
+            if (!mf.ContentType?.StartsWith("text") ?? true)
+                mf.AudioUrl = GetAudioUrl(mf);
+            return mf;
         }
         public List<Mediafile> GetIPMedia(IQueryable<Organization> orgs)
         {
@@ -403,40 +424,6 @@ namespace SIL.Transcriber.Services
 
 
         #region AI
-        private Mediafile? CreateNewMediafile(StatusInfo info)
-        {
-            Mediafile newmf = new ();
-            info.mediafile?.CopyProperties(newmf);
-            newmf.S3File = info.s3File;
-            newmf.S3Folder = info.folder;
-            int lastVers =  GetLatest(info.mediafile?.PassageId??0, info.mediafile?.ArtifactTypeId)?.VersionNumber??0;
-            newmf.VersionNumber = ++lastVers;
-            newmf.DateCreated = null;
-            newmf.DateUpdated = null;
-            dbContext.Mediafiles.Add(newmf);
-            dbContext.SaveChanges();
-            return newmf;
-        }
-        private StatusInfo GetStatusInfo(int id, string postfix)
-        {
-            StatusInfo ret = new ();
-            Mediafile? mf = MyRepository.Get(id);
-            if (mf == null)
-                return ret;
-            string nextVers="";
-            if (mf.PassageId != null)
-            {
-                Mediafile? ver = GetLatest(mf.PassageId??0, null);
-                if (ver != null)
-                    nextVers = ((ver.VersionNumber ?? 0) + 1).ToString();
-            }
-
-            Plan? plan = PlanRepository.GetWithProject(mf.PlanId);
-            ret.mediafile = mf;
-            ret.folder = mf.S3Folder ?? PlanRepository.DirectoryName(plan);
-            ret.s3File = $"{mf.S3File?[..(mf.S3File.Length - Path.GetExtension(mf.S3File)?.Length ?? 0)]}{nextVers}{postfix}{Path.GetExtension(mf.S3File)}";
-            return ret;
-        }
         private async Task SaveTasks(Mediafile[] mfs, string taskName, string[] taskIds)
         {
             if (mfs.Length != taskIds.Length)
@@ -551,49 +538,6 @@ namespace SIL.Transcriber.Services
             JObject segment = new(new JProperty("name", title), new JProperty("regionInfo", ri));
             await UpdateSegments(mf, title, segment, ri, regions);
         }
-        public async Task<Mediafile?> NoiseRemovalAsync(int id)
-        {
-            Mediafile? mf = GetFileSignedUrl(id);
-            if (mf?.AudioUrl == null)
-                return null;
-            //TODO move this to a public place?
-            string taskid = await Aeroservice.NoiseRemoval(mf.AudioUrl) ??throw new Exception("Noise Removal failed to start");
-            await SaveTask(mf, "NR", taskid);
-            return mf;
-        }
-        public async Task<Mediafile?> NoiseRemovalStatusAsync(int id, string taskId)
-        {
-            StatusInfo info = GetStatusInfo(id, "NR");
-
-            //get a status...if done create a mediafile and return the new id
-            string? resp = await Aeroservice.NoiseRemovalStatus(taskId, info.s3File, info.folder);
-            info.mediafile?.AudioQuality = resp;
-            // resp == null indicates still pending
-            if (resp == null)
-                return info.mediafile;
-            // success -> create new mediafile
-            return CreateNewMediafile(info);
-        }
-
-        public async Task<Mediafile?> VoiceConversion(int id, string targetUrl)
-        {
-            Mediafile? mf = GetFileSignedUrl(id);
-            if (mf?.AudioUrl == null)
-                return null;
-            string taskId = await Aeroservice.VoiceConversion(mf.AudioUrl, targetUrl) ?? throw new Exception("Voice Conversion failed to start");
-            await SaveTask(mf, "VC", taskId);
-            return mf;
-        }
-        public async Task<Mediafile?> VoiceConversionStatus(int id, string taskId)
-        {
-            StatusInfo info = GetStatusInfo(id, "VC");
-
-            //get a status...if done create a mediafile and return the new id
-            string? resp = await Aeroservice.VoiceConversionStatus(taskId, info.s3File, info.folder);
-            info.mediafile?.AudioQuality = resp;
-            return resp == null ? info.mediafile : CreateNewMediafile(info);
-        }
-
         public async Task<Mediafile?> Transcription(int id, string iso, bool romanize, string? method, bool phonetic = false)
         {
             Mediafile? mf = GetFileSignedUrl(id);
