@@ -46,14 +46,14 @@ public partial class OfflineDataServiceTests
     }
 
     private static async Task<List<Fileresponse>> ImportSync(IServiceProvider provider, byte[] file, int projectId = 0,
-        List<Invitation>? emailed = null, Action<OfflineDataService>? setup = null)
+        List<Invitation>? emailed = null, Action<OfflineDataService>? setup = null, int maxCalls = 20)
     {
         FakeS3Service s3 = (FakeS3Service)provider.GetRequiredService<IS3Service>();
         string name = $"sync-{Guid.NewGuid():N}.itf";
         await s3.UploadFileAsync(new MemoryStream(file), true, name, "imports");
         List<Fileresponse> responses = [];
         int start = 0;
-        for (int call = 0; call < 20; call++)
+        for (int call = 0; call < maxCalls; call++)
         {
             //a fresh scope per call, like a new request
             await using AsyncServiceScope scope = provider.CreateAsyncScope();
@@ -643,5 +643,115 @@ public partial class OfflineDataServiceTests
         Assert.Equal("Renamed", section.Name);
         Assert.Equal(sectionCreated, section.DateCreated);
         Assert.True(section.DateUpdated >= before);
+    }
+
+    //every call stops as soon as it can: one row, or one table with nothing to do
+    private static readonly Action<OfflineDataService> NoTime = service => service.SyncTimeBudgetSeconds = 0;
+
+    //a new team whose first table (no users entry) has several rows, then a project with several of each
+    private static byte[] ManyRowsFile() => SyncFile(
+        ("B_organizations", [
+            Row("organizations", "org-x", new { name = "Offline Team" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-y", new { name = "Second Team" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-z", new { name = "Third Team" }, new() { ["owner"] = "1" })]),
+        ("C_groups", [Row("groups", "grp-x", new { name = "All users", abbreviation = "all-users", allUsers = true }, new() { ["owner"] = "org-x" })]),
+        ("D_projects", [Row("projects", "proj-x", new { name = "Offline Project" },
+            new() { ["organization"] = "org-x", ["group"] = "grp-x", ["projecttype"] = "1", ["owner"] = "1" })]),
+        ("E_plans", [Row("plans", "plan-x", new { name = "Offline Project" }, new() { ["project"] = "proj-x", ["plantype"] = "1" })]),
+        ("F_sections", [Row("sections", "sec-x", new { name = "Creation", sequencenum = 1, level = 3 },
+            new() { ["plan"] = "plan-x", ["title-mediafile"] = "mf-title" })]),
+        ("G_passages", [
+            Row("passages", "psg-1", new { sequencenum = 1, book = "GEN", reference = "1:1" }, new() { ["section"] = "sec-x" }),
+            Row("passages", "psg-2", new { sequencenum = 2, book = "GEN", reference = "1:2" }, new() { ["section"] = "sec-x" }),
+            Row("passages", "psg-3", new { sequencenum = 3, book = "GEN", reference = "1:3" }, new() { ["section"] = "sec-x" })]),
+        ("H_mediafiles", [
+            Row("mediafiles", "mf-title", new { originalFile = "title.mp3", s3file = "title.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "plan-x", ["passage"] = "psg-1" }),
+            Row("mediafiles", "mf-2", new { originalFile = "two.mp3", s3file = "two.mp3", contentType = "audio/mpeg", versionNumber = 2 },
+                new() { ["plan"] = "plan-x", ["passage"] = "psg-1" }),
+            Row("mediafiles", "mf-3", new { originalFile = "three.mp3", s3file = "three.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "plan-x", ["passage"] = "psg-2" })]));
+
+    //what an import made, by offline id - comparable between databases
+    private static List<string> Imported(AppDbContext db)
+    {
+        Dictionary<int, string?> sections = db.Sections.ToDictionary(x => x.Id, x => x.OfflineId);
+        Dictionary<int, string?> passages = db.Passages.ToDictionary(x => x.Id, x => x.OfflineId);
+        Dictionary<int, string?> media = db.Mediafiles.ToDictionary(x => x.Id, x => x.OfflineId);
+        Dictionary<int, string?> plans = db.Plans.ToDictionary(x => x.Id, x => x.OfflineId);
+        Dictionary<int, string?> projects = db.Projects.ToDictionary(x => x.Id, x => x.OfflineId);
+        Dictionary<int, string?> orgs = db.Organizations.ToDictionary(x => x.Id, x => x.OfflineId);
+        return [.. db.Organizations.Select(x => $"org {x.OfflineId} {x.Name}").AsEnumerable()
+            .Concat(db.Groups.AsEnumerable().Select(x => $"group {x.OfflineId} of {orgs.GetValueOrDefault(x.OwnerId)}"))
+            .Concat(db.Projects.AsEnumerable().Select(x => $"project {x.OfflineId} of {orgs.GetValueOrDefault(x.OrganizationId)}"))
+            .Concat(db.Plans.AsEnumerable().Select(x => $"plan {x.OfflineId} of {projects.GetValueOrDefault(x.ProjectId)}"))
+            .Concat(db.Sections.AsEnumerable().Select(x => $"section {x.OfflineId} of {plans.GetValueOrDefault(x.PlanId)} title {media.GetValueOrDefault(x.TitleMediafileId ?? 0)}"))
+            .Concat(db.Passages.AsEnumerable().Select(x => $"passage {x.OfflineId} of {sections.GetValueOrDefault(x.SectionId)}"))
+            .Concat(db.Mediafiles.AsEnumerable().Select(x => $"media {x.OfflineId} of {passages.GetValueOrDefault(x.PassageId ?? 0)} v{x.VersionNumber}"))
+            .Order()];
+    }
+
+    [Fact]
+    public async Task ImportSync_StoppingAfterEveryRow_EndsTheSameAsOneRun()
+    {
+        (ServiceProvider oneRun, AsyncServiceScope oneScope, AppDbContext oneDb) = await SyncProvider();
+        await using ServiceProvider _p1 = oneRun;
+        await using AsyncServiceScope _s1 = oneScope;
+        (ServiceProvider resumed, AsyncServiceScope resumedScope, AppDbContext resumedDb) = await SyncProvider();
+        await using ServiceProvider _p2 = resumed;
+        await using AsyncServiceScope _s2 = resumedScope;
+
+        List<Fileresponse> one = await ImportSync(oneRun, ManyRowsFile());
+        List<Fileresponse> calls = await ImportSync(resumed, ManyRowsFile(), setup: NoTime, maxCalls: 500);
+
+        Assert.Single(one);
+        Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
+        Assert.True(calls.Count > 20, $"only {calls.Count} calls - the import didn't stop after each row");
+        List<string> expected = Imported(oneDb);
+        Assert.Contains("org org-z Third Team", expected);
+        Assert.Contains("section sec-x of plan-x title mf-title", expected);
+        Assert.Equal(expected, Imported(resumedDb));
+    }
+
+    [Fact]
+    public async Task ImportSync_ItfsBundle_StoppingAfterEveryRow_ImportsEveryFile()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        //an .itfs: an .itf per file
+        byte[] first = SyncFile(("B_organizations", [
+            Row("organizations", "org-a", new { name = "A" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-b", new { name = "B" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-c", new { name = "C" }, new() { ["owner"] = "1" })]));
+        byte[] second = SyncFile(("B_organizations", [
+            Row("organizations", "org-d", new { name = "D" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-e", new { name = "E" }, new() { ["owner"] = "1" }),
+            Row("organizations", "org-f", new { name = "F" }, new() { ["owner"] = "1" })]));
+        using MemoryStream bundle = new();
+        using (ZipArchive zip = new(bundle, ZipArchiveMode.Create, true))
+            foreach ((string name, byte[] bytes) in new[] { ("first.itf", first), ("second.itf", second) })
+            {
+                using Stream entry = zip.CreateEntry(name).Open();
+                entry.Write(bytes);
+            }
+        FakeS3Service s3 = (FakeS3Service)provider.GetRequiredService<IS3Service>();
+        await s3.UploadFileAsync(new MemoryStream(bundle.ToArray()), true, "bundle.itfs", "imports");
+
+        int fileIndex = 0, start = 0, calls = 0;
+        Fileresponse fr;
+        do
+        {
+            await using AsyncServiceScope call = provider.CreateAsyncScope();
+            OfflineDataService service = (OfflineDataService)call.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            NoTime(service);
+            fr = await service.ImportSyncFileAsync("bundle.itfs", fileIndex, start);
+            string[] next = fr.Startindex.Split('/');
+            fileIndex = int.Parse(next[0]);
+            start = int.Parse(next[1]);
+        } while (fr.Status == HttpStatusCode.PartialContent && ++calls < 100);
+
+        Assert.True(fr.Status == HttpStatusCode.OK, fr.Message);
+        Assert.Equal(["A", "B", "C", "D", "E", "F"], db.Organizations.Select(o => o.Name).Order().ToList());
     }
 }

@@ -1732,10 +1732,13 @@ namespace SIL.Transcriber.Services
                 || e.FullName.StartsWith("data/", StringComparison.OrdinalIgnoreCase));
         }
 
+        //how long a sync import call works before it stops and returns where to resume - replaceable so tests can
+        //make every call stop after one row
+        public int SyncTimeBudgetSeconds { get; set; } = 20;
+
         public async Task<Fileresponse> ImportSyncFileAsync(string sFile, int fileIndex, int start)
         {
-            //give myself 20 seconds to get as much as I can...
-            DateTime dtBail = DateTime.Now.AddSeconds(20);
+            DateTime dtBail = DateTime.Now.AddSeconds(SyncTimeBudgetSeconds);
             S3Response response = await _S3Service.ReadObjectDataAsync(sFile, "imports");
             if (response.FileStream == null)
                 return FileNotFound(sFile);
@@ -1756,6 +1759,7 @@ namespace SIL.Transcriber.Services
                 ZipArchiveEntry entry = archive.Entries[ix];
                 ZipArchive zipEntry = new(entry.Open());
                 Fileresponse fr = await ProcessSyncFileAsync(zipEntry, 0, entry.Name, start, dtBail);
+                start = 0; //only the file being resumed starts part way - the ones after it start at the beginning
                 if (fr.Status is HttpStatusCode.OK or HttpStatusCode.PartialContent)
                 { //remove beginning and ending brackets
                     string msg = fr.Message.StartsWith('[')
@@ -1796,8 +1800,7 @@ namespace SIL.Transcriber.Services
 
         public async Task<Fileresponse> ImportSyncFileAsync(int projectId, string sFile, int start)
         {
-            //give myself 20 seconds to get as much as I can...
-            DateTime dtBail = DateTime.Now.AddSeconds(20);
+            DateTime dtBail = DateTime.Now.AddSeconds(SyncTimeBudgetSeconds);
             S3Response response = await _S3Service.ReadObjectDataAsync(sFile, "imports");
             if (response.FileStream == null)
                 return FileNotFound(sFile);
@@ -2485,13 +2488,19 @@ namespace SIL.Transcriber.Services
                 int startId = -1;
                 start = StartIndex.GetStart(start, ref startId);
                 //the data entries, parents first; applied twice - the second pass only fills in links to rows
-                //that came later in the file. start counts through both passes.
+                //that came later in the file. start counts the steps through both passes from 1: a resume index
+                //for the first step (0 * 10000000 + row) would read back as step "row".
                 List<ZipArchiveEntry> entries = SyncDataEntries(archive);
                 int steps = entries.Count * 2;
-                while (start < steps && DateTime.Now < dtBail)
+                if (start == 0)
+                    start = 1;
+                bool cleanupOnly = start > steps; //all that's left is linking offline ids
+                bool firstStep = true; //every call gets something done, however late it is
+                while (start <= steps && (firstStep || DateTime.Now < dtBail))
                 {
-                    bool relink = start >= entries.Count;
-                    ZipArchiveEntry entry = entries[start % entries.Count];
+                    firstStep = false;
+                    bool relink = start > entries.Count;
+                    ZipArchiveEntry entry = entries[(start - 1) % entries.Count];
                     string name = SyncTableName(entry);
                     string? json = new StreamReader(entry.Open()).ReadToEnd();
                     Document? doc = JsonSerializer.Deserialize<Document>(
@@ -2515,14 +2524,15 @@ namespace SIL.Transcriber.Services
                     }
                     start = StartIndex.SetStart(start, ref startId);
                 }
-                int ret = await dbContext.SaveChangesNoTimestampAsync();
+                await SyncSaveChangesAsync();
                 bool complete = false;
-                if (start >= steps)
+                if (start > steps)
                 {
                     int planId = SyncFilePlanId(archive);
                     if (planId <= 0) //don't return incomplete - the client would keep resuming
                         Logger.LogWarning("Sync import {File}: no plan for the file's project, offline links not resolved", sFile);
-                    complete = UpdateOfflineIds(dtBail, planId);
+                    //its stages start over on each call, so a call with nothing else to do finishes it
+                    complete = UpdateOfflineIds(cleanupOnly ? DateTime.MaxValue : dtBail, planId);
                 }
 
                 _ = report.RemoveAll(s => s.Length == 0);
