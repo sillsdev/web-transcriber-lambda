@@ -662,46 +662,58 @@ public class OfflineDataServiceTests
     }
 
     [Fact]
-    public async Task UpdateOfflineIds_ScopesRecordingMatchToPlanOrOrganization()
+    public async Task UpdateOfflineIds_ResolvesOnlyIntoTheImportedPlan()
     {
-        // Project copy reuses OfflineId in every copied plan, so "X" is live in plans 601 and 602 (org 61) and 701 (org 71).
+        // Project copy reuses OfflineId in every copied plan, so "X" is live in plans 601, 602 (org 61) and 701 (org 71).
+        // One plan per project. Resolve for plan 602.
         await using ServiceProvider provider = BuildServiceProvider($"update-offline-ids-{Guid.NewGuid():N}");
         await using AsyncServiceScope scope = provider.CreateAsyncScope();
         AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         await db.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
         SeedLookupData(db);
         SeedCurrentUser(db);
-        foreach ((int org, int[] plans) in new[] { (61, new[] { 601, 602 }), (71, new[] { 701 }) })
+        foreach ((int org, int plan) in new[] { (61, 601), (61, 602), (71, 701) })
         {
-            db.Organizations.Add(new Organization { Id = org, Name = $"Org {org}", OwnerId = 1, Slug = $"org-{org}" });
-            db.Projects.Add(new Project { Id = org * 10, Name = $"Project {org}", OrganizationId = org, OwnerId = 1, ProjecttypeId = 1 });
-            foreach (int plan in plans)
-            {
-                db.Plans.Add(new Plan { Id = plan, Name = $"Plan {plan}", Slug = $"plan-{plan}", ProjectId = org * 10, OwnerId = 1, PlantypeId = 1 });
-                db.Mediafiles.Add(new Mediafile { Id = plan * 10, PlanId = plan, OfflineId = "X", ContentType = "audio/wav" });
-            }
+            if (db.Organizations.Local.All(o => o.Id != org))
+                db.Organizations.Add(new Organization { Id = org, Name = $"Org {org}", OwnerId = 1, Slug = $"org-{org}" });
+            db.Projects.Add(new Project { Id = plan * 10 + 1, Name = $"Project {plan}", OrganizationId = org, OwnerId = 1, ProjecttypeId = 1 });
+            db.Plans.Add(new Plan { Id = plan, Name = $"Plan {plan}", Slug = $"plan-{plan}", ProjectId = plan * 10 + 1, OwnerId = 1, PlantypeId = 1 });
+            db.Mediafiles.Add(new Mediafile { Id = plan * 10, PlanId = plan, OfflineId = "X", ContentType = "audio/wav" });
         }
-        db.Orgworkflowsteps.Add(new Orgworkflowstep { Id = 79, OrganizationId = 71, Name = "Step", Process = "OBT", Tool = "{}", Permissions = "{}" });
-        db.Mediafiles.Add(new Mediafile { Id = 6030, PlanId = 602, OfflineSourceMediaId = "X", ContentType = "audio/wav" });
+        db.Orgworkflowsteps.Add(new Orgworkflowstep { Id = 69, OrganizationId = 61, Name = "Step", Process = "OBT", Tool = "{}", Permissions = "{}" });
+        db.Mediafiles.AddRange(
+            new Mediafile { Id = 6030, PlanId = 602, OfflineSourceMediaId = "X", ContentType = "audio/wav" },
+            new Mediafile { Id = 6031, PlanId = 601, OfflineSourceMediaId = "X", ContentType = "audio/wav" });
         db.IntellectualPropertys.AddRange(
-            new Intellectualproperty { Id = 81, OrganizationId = 71, OfflineMediafileId = "X" },
-            new Intellectualproperty { Id = 82, OrganizationId = 61, OfflineMediafileId = "X" });
-        db.Discussions.Add(new Discussion { Id = 91, OrgWorkflowStepId = 79, OfflineMediafileId = "X" });
+            new Intellectualproperty { Id = 81, OrganizationId = 61, OfflineMediafileId = "X" },
+            new Intellectualproperty { Id = 82, OrganizationId = 71, OfflineMediafileId = "X" },
+            new Intellectualproperty { Id = 83, OrganizationId = 61, OfflineMediafileId = "no-such-recording" });
+        db.Discussions.Add(new Discussion { Id = 91, OrgWorkflowStepId = 69, OfflineMediafileId = "X" });
         db.Comments.Add(new Comment { Id = 92, DiscussionId = 91, OfflineMediafileId = "X" });
+        // a comment on a discussion whose recording is in plan 601 belongs to that plan, not this import
+        db.Discussions.Add(new Discussion { Id = 93, OrgWorkflowStepId = 69, MediafileId = 6010 });
+        db.Comments.Add(new Comment { Id = 94, DiscussionId = 93, OfflineMediafileId = "X" });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        DateTime? noCandidateUpdated = db.IntellectualPropertys.Single(i => i.Id == 83).DateUpdated;
 
         OfflineDataService service = (OfflineDataService)scope.ServiceProvider.GetRequiredService<IOfflineDataService>();
         bool complete = (bool)typeof(OfflineDataService)
             .GetMethod("UpdateOfflineIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-            .Invoke(service, [DateTime.Now.AddMinutes(5)])!;
+            .Invoke(service, [DateTime.Now.AddMinutes(5), 602])!;
 
         Assert.True(complete);
-        Assert.Equal(6020, db.Mediafiles.Single(m => m.Id == 6030).SourceMediaId);           // same plan
-        Assert.Equal(7010, db.IntellectualPropertys.Single(i => i.Id == 81).ReleaseMediafileId); // only candidate in org 71
-        Assert.Null(db.IntellectualPropertys.Single(i => i.Id == 82).ReleaseMediafileId);        // two plans in org 61: left unresolved
-        Assert.Equal("X", db.IntellectualPropertys.Single(i => i.Id == 82).OfflineMediafileId);
-        Assert.Equal(7010, db.Discussions.Single(d => d.Id == 91).MediafileId);                 // org via workflow step
-        Assert.Equal(7010, db.Comments.Single(c => c.Id == 92).MediafileId);                    // plan via discussion's recording
+        Assert.Equal(6020, db.Mediafiles.Single(m => m.Id == 6030).SourceMediaId);              // same plan
+        Assert.Null(db.Mediafiles.Single(m => m.Id == 6031).SourceMediaId);                     // other plan: left for its own import
+        Assert.Equal(6020, db.IntellectualPropertys.Single(i => i.Id == 81).ReleaseMediafileId); // the plan's org
+        Assert.Equal("X", db.IntellectualPropertys.Single(i => i.Id == 82).OfflineMediafileId); // other org: untouched
+        Intellectualproperty noCandidate = db.IntellectualPropertys.Single(i => i.Id == 83);       // nothing to match: untouched
+        Assert.Equal("no-such-recording", noCandidate.OfflineMediafileId);
+        Assert.Equal(noCandidateUpdated, noCandidate.DateUpdated);
+        Assert.Equal(6020, db.Discussions.Single(d => d.Id == 91).MediafileId);
+        Assert.Equal(6020, db.Comments.Single(c => c.Id == 92).MediafileId);
+        Assert.Equal("X", db.Comments.Single(c => c.Id == 94).OfflineMediafileId);              // discussion in plan 601: untouched
+        Assert.Null(db.Comments.Single(c => c.Id == 94).MediafileId);
     }
 
     private static ServiceProvider BuildServiceProvider(string databaseName)
