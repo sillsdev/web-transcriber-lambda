@@ -338,7 +338,29 @@ public class OfflineDataServiceTests
             SeedLookupData(dbContext);
             SeedCurrentUser(dbContext);
             fixture = SeedCopyProjectResourceFixture(dbContext, s3Service);
+            // a recording whose source media is in another project's plan - that source isn't copied
+            dbContext.Projects.Add(new Project { Id = 3501, Name = "Outside Project", Slug = "outside-project", OrganizationId = 3599, OwnerId = 1, ProjecttypeId = 1 });
+            dbContext.Plans.Add(new Plan { Id = 3502, Name = "Outside Plan", Slug = "outside-plan", ProjectId = 3501, OwnerId = 1, PlantypeId = 1 });
+            dbContext.Sections.Add(new Section { Id = 3505, Name = "Outside Section", PlanId = 3502, Sequencenum = 1, Level = 1, State = "assigned", PublishTo = "{}" });
+            dbContext.Passages.Add(new Passage { Id = 3506, Title = "Outside Passage", Book = "GEN", Reference = "2:1", State = "approved", Sequencenum = 1, SectionId = 3505, PassagetypeId = 1 });
+            dbContext.Mediafiles.AddRange(
+                new Mediafile { Id = 3503, PlanId = 3502, PassageId = 3506, ContentType = "text/plain", OriginalFile = "outside-source.txt", Transcription = "outside" },
+                new Mediafile { Id = 3504, PlanId = 3202, ContentType = "text/plain", OriginalFile = "uses-outside-source.txt", Transcription = "uses outside", SourceMediaId = 3503, ResourcePassageId = 3506 });
+            // ...and one whose outside source and resource passage are archived - the copy must not point at them
+            Passage archivedPassage = new() { Id = 3507, Title = "Archived Outside Passage", Book = "GEN", Reference = "2:2", State = "approved", Sequencenum = 2, SectionId = 3505, PassagetypeId = 1 };
+            Mediafile archivedSource = new() { Id = 3508, PlanId = 3502, PassageId = 3507, ContentType = "text/plain", OriginalFile = "archived-source.txt", Transcription = "archived" };
+            dbContext.Passages.Add(archivedPassage);
+            dbContext.Mediafiles.AddRange(archivedSource,
+                new Mediafile { Id = 3509, PlanId = 3202, ContentType = "text/plain", OriginalFile = "uses-archived-source.txt", Transcription = "uses archived", SourceMediaId = 3508, ResourcePassageId = 3507 });
             await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            // AppDbContext forces Archived=false on insert, so archive afterwards. Not via Remove: EF would null
+            // 3509's SourceMediaId/ResourcePassageId as soon as their principals are removed.
+            archivedSource.Archived = true;
+            archivedPassage.Archived = true;
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            Mediafile usesArchivedSource = dbContext.Mediafiles.Single(m => m.Id == 3509);
+            Assert.Equal(3508, usesArchivedSource.SourceMediaId);
+            Assert.Equal(3507, usesArchivedSource.ResourcePassageId);
         }
 
         await using (AsyncServiceScope copyScope = provider.CreateAsyncScope())
@@ -388,6 +410,18 @@ public class OfflineDataServiceTests
             Assert.Equal(copiedLinkedSourcePassage.Id, copiedLinkedSourceMedia.PassageId);
             Assert.Equal(copiedPlan.Id, copiedLinkedSourceMedia.PlanId);
             Assert.NotEqual(fixture.LinkedSourceMediaId, copiedLinkedSourceMedia.Id);
+
+            // source media outside the copied plan isn't copied; the copy keeps pointing at the original
+            Mediafile usesOutside = dbContext.Mediafiles.Single(media => media.PlanId == copiedPlan.Id && media.OriginalFile == "uses-outside-source.txt");
+            Assert.Equal(3503, usesOutside.SourceMediaId);
+            Assert.Equal(3506, usesOutside.ResourcePassageId);
+            Assert.Single(dbContext.Mediafiles, media => media.OriginalFile == "outside-source.txt");
+            Assert.Single(dbContext.Passages, passage => passage.Title == "Outside Passage");
+
+            // archived originals aren't linked
+            Mediafile usesArchived = dbContext.Mediafiles.Single(media => media.PlanId == copiedPlan.Id && media.OriginalFile == "uses-archived-source.txt");
+            Assert.Null(usesArchived.SourceMediaId);
+            Assert.Null(usesArchived.ResourcePassageId);
         }
     }
 
@@ -555,6 +589,172 @@ public class OfflineDataServiceTests
             Project? importedProject = dbContext.Projects.FirstOrDefault(p => p.OrganizationId == targetOrgId);
             Assert.NotNull(importedProject);
         }
+    }
+
+    [Fact]
+    public async Task MediafileCreateAsync_RetryWithSameOfflineIdAndPlan_ReturnsExistingRow()
+    {
+        // POST /api/mediafiles is idempotent on (PlanId, OfflineId), like the ITF import rule,
+        // so the web client can safely retry a create whose response was lost.
+        foreach (string name in new[] { "SIL_TR_AERO_DOMAIN", "SIL_TR_AERO_BUCKET" }) //AeroService ctor needs these
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+                Environment.SetEnvironmentVariable(name, "test");
+        await using ServiceProvider provider = BuildServiceProvider($"mediafile-retry-{Guid.NewGuid():N}");
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            dbContext.Plans.AddRange(
+                new Plan { Id = 501, Name = "Plan", Slug = "plan", ProjectId = 1, OwnerId = 1, PlantypeId = 1 },
+                new Plan { Id = 502, Name = "Other", Slug = "other", ProjectId = 1, OwnerId = 1, PlantypeId = 1 });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        async Task<Mediafile?> Create(int planId, string? offlineId = "pending-1")
+        {
+            await using AsyncServiceScope scope = provider.CreateAsyncScope();
+            ResourceType type = scope.ServiceProvider.GetRequiredService<IResourceGraph>().GetResourceType<Mediafile>();
+            JsonApiDotNetCore.Middleware.JsonApiRequest request = (JsonApiDotNetCore.Middleware.JsonApiRequest)scope.ServiceProvider.GetRequiredService<JsonApiDotNetCore.Middleware.IJsonApiRequest>();
+            request.Kind = JsonApiDotNetCore.Middleware.EndpointKind.Primary;
+            request.PrimaryResourceType = type;
+            request.WriteOperation = JsonApiDotNetCore.Middleware.WriteOperationKind.CreateResource;
+            TargetedFields targeted = (TargetedFields)scope.ServiceProvider.GetRequiredService<ITargetedFields>();
+            foreach (string name in new[] { "plan-id", "offline-id", "content-type", "transcription" })
+                targeted.Attributes.Add(type.GetAttributeByPublicName(name));
+            MediafileService service = (MediafileService)scope.ServiceProvider.GetRequiredService<JsonApiDotNetCore.Services.IResourceService<Mediafile, int>>();
+            return await service.CreateAsync(
+                new Mediafile { PlanId = planId, OfflineId = offlineId, ContentType = "text/markdown", Transcription = "note" },
+                TestContext.Current.CancellationToken);
+        }
+
+        Mediafile? first = await Create(501);
+        Mediafile? retry = await Create(501);
+        Mediafile? otherPlan = await Create(502);
+        Assert.NotNull(first);
+        Assert.NotNull(retry);
+        Assert.NotNull(otherPlan);
+        Assert.Equal(first.Id, retry.Id);
+        Assert.NotEqual(first.Id, otherPlan.Id);
+        Assert.Equal(502, otherPlan.PlanId);
+
+        // null/empty OfflineId never matches
+        Mediafile? blank1 = await Create(501, "");
+        Mediafile? blank2 = await Create(501, "");
+        Mediafile? null1 = await Create(501, null);
+        Assert.NotNull(blank1);
+        Assert.NotNull(blank2);
+        Assert.NotNull(null1);
+        Assert.Equal(3, new[] { blank1.Id, blank2.Id, null1.Id }.Distinct().Count());
+
+        // an archived row doesn't match
+        await using (AsyncServiceScope archiveScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = archiveScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            dbContext.Mediafiles.Remove(dbContext.Mediafiles.Single(m => m.Id == first.Id)); //soft delete
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+        Mediafile? afterArchive = await Create(501);
+        Assert.NotNull(afterArchive);
+        Assert.NotEqual(first.Id, afterArchive.Id);
+        Assert.False(afterArchive.Archived);
+    }
+
+    [Fact]
+    public async Task UpdateOfflineIds_ResolvesOnlyIntoTheImportedPlan()
+    {
+        // Project copy reuses OfflineId in every copied plan, so "X" is live in plans 601, 602 (org 61) and 701 (org 71).
+        // One plan per project. Resolve for plan 602.
+        await using ServiceProvider provider = BuildServiceProvider($"update-offline-ids-{Guid.NewGuid():N}");
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+        SeedLookupData(db);
+        SeedCurrentUser(db);
+        foreach ((int org, int plan) in new[] { (61, 601), (61, 602), (71, 701) })
+        {
+            if (db.Organizations.Local.All(o => o.Id != org))
+                db.Organizations.Add(new Organization { Id = org, Name = $"Org {org}", OwnerId = 1, Slug = $"org-{org}" });
+            db.Projects.Add(new Project { Id = plan * 10 + 1, Name = $"Project {plan}", OrganizationId = org, OwnerId = 1, ProjecttypeId = 1 });
+            db.Plans.Add(new Plan { Id = plan, Name = $"Plan {plan}", Slug = $"plan-{plan}", ProjectId = plan * 10 + 1, OwnerId = 1, PlantypeId = 1 });
+            db.Mediafiles.Add(new Mediafile { Id = plan * 10, PlanId = plan, OfflineId = "X", ContentType = "audio/wav" });
+        }
+        db.Orgworkflowsteps.Add(new Orgworkflowstep { Id = 69, OrganizationId = 61, Name = "Step", Process = "OBT", Tool = "{}", Permissions = "{}" });
+        db.Mediafiles.AddRange(
+            new Mediafile { Id = 6030, PlanId = 602, OfflineSourceMediaId = "X", ContentType = "audio/wav" },
+            new Mediafile { Id = 6031, PlanId = 601, OfflineSourceMediaId = "X", ContentType = "audio/wav" });
+        db.IntellectualPropertys.AddRange(
+            new Intellectualproperty { Id = 81, OrganizationId = 61, OfflineMediafileId = "X" },
+            new Intellectualproperty { Id = 82, OrganizationId = 71, OfflineMediafileId = "X" },
+            new Intellectualproperty { Id = 83, OrganizationId = 61, OfflineMediafileId = "no-such-recording" });
+        db.Orgkeytermtargets.Add(new Orgkeytermtarget { Id = 85, OrganizationId = 61, Term = "term", OfflineMediafileId = "X" });
+        // "Y" is only in plan 602
+        db.Mediafiles.Add(new Mediafile { Id = 6025, PlanId = 602, OfflineId = "Y", ContentType = "audio/wav" });
+        db.Discussions.Add(new Discussion { Id = 95, OrgWorkflowStepId = 69, OfflineMediafileId = "Y" });
+        db.Comments.Add(new Comment { Id = 96, DiscussionId = 95, OfflineMediafileId = "Y" });
+        // "X" is in plans 601, 602 and 701 - a discussion has no plan of its own, so this import can't claim it
+        db.Discussions.Add(new Discussion { Id = 91, OrgWorkflowStepId = 69, OfflineMediafileId = "X" });
+        db.Comments.Add(new Comment { Id = 92, DiscussionId = 91, OfflineMediafileId = "X" });
+        // a comment on a discussion whose recording is in plan 601 belongs to that plan, not this import
+        db.Discussions.Add(new Discussion { Id = 93, OrgWorkflowStepId = 69, MediafileId = 6010 });
+        db.Comments.Add(new Comment { Id = 94, DiscussionId = 93, OfflineMediafileId = "X" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        DateTime? noCandidateUpdated = db.IntellectualPropertys.Single(i => i.Id == 83).DateUpdated;
+
+        OfflineDataService service = (OfflineDataService)scope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+        bool complete = (bool)typeof(OfflineDataService)
+            .GetMethod("UpdateOfflineIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(service, [DateTime.Now.AddMinutes(5), 602])!;
+
+        Assert.True(complete);
+        Assert.Equal(6020, db.Mediafiles.Single(m => m.Id == 6030).SourceMediaId);              // same plan
+        Assert.Null(db.Mediafiles.Single(m => m.Id == 6031).SourceMediaId);                     // other plan: left for its own import
+        Assert.Equal(6010, db.IntellectualPropertys.Single(i => i.Id == 81).ReleaseMediafileId); // anywhere in the plan's org (lowest id)
+        Assert.Equal(6010, db.Orgkeytermtargets.Single(k => k.Id == 85).MediafileId);
+        Assert.Equal("X", db.IntellectualPropertys.Single(i => i.Id == 82).OfflineMediafileId); // other org: untouched
+        Intellectualproperty noCandidate = db.IntellectualPropertys.Single(i => i.Id == 83);       // nothing to match: untouched
+        Assert.Equal("no-such-recording", noCandidate.OfflineMediafileId);
+        Assert.Equal(noCandidateUpdated, noCandidate.DateUpdated);
+        Assert.Equal(6025, db.Discussions.Single(d => d.Id == 95).MediafileId);                 // only in this plan
+        Assert.Equal(6025, db.Comments.Single(c => c.Id == 96).MediafileId);
+        Assert.Null(db.Discussions.Single(d => d.Id == 91).MediafileId);                        // in other plans too: pending
+        Assert.Equal("X", db.Discussions.Single(d => d.Id == 91).OfflineMediafileId);
+        Assert.Equal("X", db.Comments.Single(c => c.Id == 92).OfflineMediafileId);
+        Assert.Equal("X", db.Comments.Single(c => c.Id == 94).OfflineMediafileId);              // discussion in plan 601: untouched
+        Assert.Null(db.Comments.Single(c => c.Id == 94).MediafileId);
+    }
+
+    [Fact]
+    public async Task SyncFilePlanId_FindsPlanWhenProjectWasRenamedOnServer()
+    {
+        // the desktop's sync file still has the old project name
+        await using ServiceProvider provider = BuildServiceProvider($"sync-plan-{Guid.NewGuid():N}");
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+        SeedLookupData(db);
+        SeedCurrentUser(db);
+        db.Organizations.Add(new Organization { Id = 51, Name = "Org", OwnerId = 1, Slug = "org-51" });
+        db.Projects.Add(new Project { Id = 52, Name = "New Name", OrganizationId = 51, OwnerId = 1, ProjecttypeId = 1 });
+        db.Plans.Add(new Plan { Id = 53, Name = "Plan", Slug = "plan-53", ProjectId = 52, OwnerId = 1, PlantypeId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        using MemoryStream stream = new();
+        using (ZipArchive write = new(stream, ZipArchiveMode.Create, true))
+            AddJsonEntry(write, "data/D_projects.json",
+                [new Project { Id = 52, Name = "Old Name", OrganizationId = 51, ProjecttypeId = 1, Projecttype = new Projecttype { Id = 1, Name = "Story" } }],
+                scope.ServiceProvider);
+        using ZipArchive archive = OpenArchive(stream.ToArray());
+
+        OfflineDataService service = (OfflineDataService)scope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+        object? Call(string method) => typeof(OfflineDataService)
+            .GetMethod(method, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(service, [archive]);
+
+        Assert.Equal(0, ((Project?)Call("GetFileProject"))?.Id); // the rename makes GetFileProject treat it as new
+        Assert.Equal(53, (int)Call("SyncFilePlanId")!);           // but the rows' plan is still found
     }
 
     private static ServiceProvider BuildServiceProvider(string databaseName)

@@ -1851,118 +1851,169 @@ namespace SIL.Transcriber.Services
             }
         }
 
-        private bool UpdateOfflineIds(DateTime dtBail)
+        //Live recordings in the plan for these offline ids, in one query: offline id -> lowest live id
+        private Dictionary<string, int> PlanMediaByOfflineId(int planId, IEnumerable<string?> offlineIds)
         {
-            /* fix comment ids */
-            List<Comment> comments = [.. dbContext.Comments.Where(
-                c => c.OfflineMediafileId != null
-            )];
+            List<string> ids = [.. offlineIds.Where(id => !string.IsNullOrEmpty(id)).Select(id => id!).Distinct()];
+            return ids.Count == 0 ? [] : dbContext.Mediafiles
+                .Where(m => !m.Archived && m.PlanId == planId && m.OfflineId != null && ids.Contains(m.OfflineId))
+                .Select(m => new { m.OfflineId, m.Id })
+                .ToList()
+                .GroupBy(m => m.OfflineId!)
+                .ToDictionary(g => g.Key, g => g.Min(m => m.Id));
+        }
+
+        //Live recordings anywhere in the org for these offline ids, in one query: offline id -> lowest live id
+        private Dictionary<string, int> OrgMediaByOfflineId(int orgId, IEnumerable<string?> offlineIds)
+        {
+            List<string> ids = [.. offlineIds.Where(id => !string.IsNullOrEmpty(id)).Select(id => id!).Distinct()];
+            return ids.Count == 0 ? [] : dbContext.Mediafiles
+                .Where(m => !m.Archived && m.Plan!.Project.OrganizationId == orgId && m.OfflineId != null && ids.Contains(m.OfflineId))
+                .Select(m => new { m.OfflineId, m.Id })
+                .ToList()
+                .GroupBy(m => m.OfflineId!)
+                .ToDictionary(g => g.Key, g => g.Min(m => m.Id));
+        }
+
+        //Offline references resolve to recordings in the plan being imported (every project has one plan).
+        //Project copy reuses OfflineId (the source row id) in every copied plan, so matching outside the plan could pick
+        //another project's recording. Each step loads only pending rows with a live candidate in the plan (EXISTS in sql),
+        //so references for other projects, or that can't resolve, aren't rescanned when a resumed import reruns this.
+        //A discussion, or a comment on a discussion without a recording, has no plan of its own: it only resolves if no
+        //other plan has a live recording with that OfflineId - otherwise the plan that happened to run this would claim it.
+        //Ambiguous rows stay pending and untouched, so a later import can reconsider them.
+        //Releases and key-term targets are for the whole org: they resolve to a recording anywhere in the plan's org.
+        //Queries are tracked, so SaveChanges writes only rows that were resolved (no DateUpdated bump on the rest).
+        private bool UpdateOfflineIds(DateTime dtBail, int planId)
+        {
             if (DateTime.Now > dtBail)
                 return false;
-            foreach (Comment c in comments)
-            {
-                Mediafile? mediafile = dbContext.Mediafiles
-                    .Where(m => m.OfflineId == c.OfflineMediafileId && !m.Archived)
-                    .FirstOrDefault();
-                if (mediafile != null)
-                {
-                    c.OfflineMediafileId = null;
-                    c.MediafileId = mediafile.Id;
-                    c.LastModifiedOrigin = "electron";
-                    c.DateUpdated = DateTime.UtcNow;
-                }
-                if (DateTime.Now > dtBail)
-                {
-                    dbContext.Comments.UpdateRange(comments);
-                    return false;
-                }
-            }
-            dbContext.Comments.UpdateRange(comments);
-            comments = [.. dbContext.Comments.Where(
-                c => c.DiscussionId == null && c.OfflineDiscussionId != null
-            )];
-            foreach (Comment c in comments)
-            {
-                Discussion? discussion = dbContext.Discussions
-                    .Where(m => m.OfflineId == c.OfflineDiscussionId && !m.Archived)
-                    .FirstOrDefault();
-                if (discussion != null)
-                {
-                    c.DiscussionId = discussion.Id;
-                    c.LastModifiedOrigin = "electron";
-                    c.DateUpdated = DateTime.UtcNow;
-                }
-            }
-            dbContext.Comments.UpdateRange(comments);
-            /* fix discussion ids */
+            if (planId <= 0)
+                return true;
+            int orgId = dbContext.Plans.Where(p => p.Id == planId).Select(p => p.Project.OrganizationId).FirstOrDefault();
+
+            /* fix discussion recording ids - a pending discussion has no plan of its own (its recording is what's missing),
+               so it only resolves when no other plan has a live recording with that OfflineId */
             List<Discussion> discussions = [.. dbContext.Discussions.Where(
-                d => d.MediafileId == null && d.OfflineMediafileId != null
+                d => d.MediafileId == null && d.OfflineMediafileId != null && !d.Archived
+                    && dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId == planId && m.OfflineId == d.OfflineMediafileId)
+                    && !dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId != planId && m.OfflineId == d.OfflineMediafileId)
             )];
+            Dictionary<string, int> media = PlanMediaByOfflineId(planId, discussions.Select(d => d.OfflineMediafileId));
             foreach (Discussion d in discussions)
             {
-                Mediafile? mediafile = dbContext.Mediafiles
-                    .Where(m => m.OfflineId == d.OfflineMediafileId && !m.Archived)
-                    .FirstOrDefault();
-                if (mediafile != null)
+                if (media.TryGetValue(d.OfflineMediafileId!, out int id))
                 {
-                    d.MediafileId = mediafile.Id;
+                    d.MediafileId = id;
                     d.LastModifiedOrigin = "electron";
                     d.DateUpdated = DateTime.UtcNow;
                 }
             }
-            dbContext.Discussions.UpdateRange(discussions);
+            _ = dbContext.SaveChanges();
+            if (DateTime.Now > dtBail)
+                return false;
 
-            List<Mediafile> mediafiles = [.. dbContext.Mediafiles.Where(
-                c => c.SourceMediaId == null && c.OfflineSourceMediaId != null  && !c.Archived
+            /* fix comment discussion ids - matched by OfflineId */
+            List<Comment> comments = [.. dbContext.Comments.Where(
+                c => c.DiscussionId == null && c.OfflineDiscussionId != null
+                    && dbContext.Discussions.Any(d => !d.Archived && d.OfflineId == c.OfflineDiscussionId)
             )];
+            List<string> offlineDiscussionIds = [.. comments.Select(c => c.OfflineDiscussionId!).Distinct()];
+            Dictionary<string, int> discussionByOfflineId = offlineDiscussionIds.Count == 0 ? [] : dbContext.Discussions
+                .Where(d => !d.Archived && d.OfflineId != null && offlineDiscussionIds.Contains(d.OfflineId))
+                .Select(d => new { d.OfflineId, d.Id })
+                .ToList()
+                .GroupBy(d => d.OfflineId!)
+                .ToDictionary(g => g.Key, g => g.Min(d => d.Id));
+            foreach (Comment c in comments)
+            {
+                if (discussionByOfflineId.TryGetValue(c.OfflineDiscussionId!, out int discussionId))
+                {
+                    c.DiscussionId = discussionId;
+                    c.LastModifiedOrigin = "electron";
+                    c.DateUpdated = DateTime.UtcNow;
+                }
+            }
+            _ = dbContext.SaveChanges();
+            if (DateTime.Now > dtBail)
+                return false;
+
+            /* fix comment recording ids - skip comments whose discussion's recording is in another plan */
+            comments = [.. dbContext.Comments.Where(
+                c => c.OfflineMediafileId != null
+                    && !dbContext.Discussions.Any(d => d.Id == c.DiscussionId && d.Mediafile != null && d.Mediafile.PlanId != planId)
+                    && dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId == planId && m.OfflineId == c.OfflineMediafileId)
+                    //the discussion's recording puts it in this plan, or no other plan could claim it
+                    && (dbContext.Discussions.Any(d => d.Id == c.DiscussionId && d.Mediafile != null && d.Mediafile.PlanId == planId)
+                        || !dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId != planId && m.OfflineId == c.OfflineMediafileId))
+            )];
+            media = PlanMediaByOfflineId(planId, comments.Select(c => c.OfflineMediafileId));
+            foreach (Comment c in comments)
+            {
+                if (media.TryGetValue(c.OfflineMediafileId!, out int id))
+                {
+                    c.OfflineMediafileId = null;
+                    c.MediafileId = id;
+                    c.LastModifiedOrigin = "electron";
+                    c.DateUpdated = DateTime.UtcNow;
+                }
+            }
+            _ = dbContext.SaveChanges();
+            if (DateTime.Now > dtBail)
+                return false;
+
+            /* fix source media ids - recordings in this plan, source in this plan */
+            List<Mediafile> mediafiles = [.. dbContext.Mediafiles.Where(
+                c => c.PlanId == planId && c.SourceMediaId == null && c.OfflineSourceMediaId != null && !c.Archived
+                    && dbContext.Mediafiles.Any(sm => !sm.Archived && sm.PlanId == planId && sm.OfflineId == c.OfflineSourceMediaId)
+            )];
+            media = PlanMediaByOfflineId(planId, mediafiles.Select(m => m.OfflineSourceMediaId));
             foreach (Mediafile m in mediafiles)
             {
-                Mediafile? sourcemedia = dbContext.Mediafiles
-                    .Where(sm => sm.OfflineId == m.OfflineSourceMediaId  && !sm.Archived)
-                    .FirstOrDefault();
-                if (sourcemedia != null)
+                if (media.TryGetValue(m.OfflineSourceMediaId!, out int id))
                 {
-                    m.SourceMediaId = sourcemedia.Id;
+                    m.SourceMediaId = id;
                     m.LastModifiedOrigin = "electron";
                     m.DateUpdated = DateTime.UtcNow;
                 }
             }
-            dbContext.Mediafiles.UpdateRange(mediafiles);
+            _ = dbContext.SaveChanges();
+            if (DateTime.Now > dtBail)
+                return false;
+
+            /* fix intellectual property release ids - in the plan's organization */
+            //releases and key-term targets are for the whole org: resolve to a recording anywhere in the plan's org
             List<Intellectualproperty> ips = [.. dbContext.IntellectualPropertys.Where(
-                c => c.OfflineMediafileId != null
+                c => c.OfflineMediafileId != null && c.OrganizationId == orgId
+                    && dbContext.Mediafiles.Any(m => !m.Archived && m.OfflineId == c.OfflineMediafileId && m.Plan!.Project.OrganizationId == orgId)
             )];
+            media = OrgMediaByOfflineId(orgId, ips.Select(c => c.OfflineMediafileId));
             foreach (Intellectualproperty c in ips)
             {
-                Mediafile? mediafile = dbContext.Mediafiles
-                    .Where(m => m.OfflineId == c.OfflineMediafileId && ! m.Archived)
-                    .FirstOrDefault();
-                if (mediafile != null)
+                if (media.TryGetValue(c.OfflineMediafileId!, out int id))
                 {
                     c.OfflineMediafileId = null;
-                    c.ReleaseMediafileId = mediafile.Id;
+                    c.ReleaseMediafileId = id;
                     c.LastModifiedOrigin = "electron";
                     c.DateUpdated = DateTime.UtcNow;
                 }
             }
-            dbContext.IntellectualPropertys.UpdateRange(ips);
-            /* fix Orgkeytermtarget ids */
+            /* fix Orgkeytermtarget ids - in the plan's organization */
             List<Orgkeytermtarget> ktts = [.. dbContext.Orgkeytermtargets.Where(
-                c => c.OfflineMediafileId != null
+                c => c.OfflineMediafileId != null && c.OrganizationId == orgId
+                    && dbContext.Mediafiles.Any(m => !m.Archived && m.OfflineId == c.OfflineMediafileId && m.Plan!.Project.OrganizationId == orgId)
             )];
+            media = OrgMediaByOfflineId(orgId, ktts.Select(c => c.OfflineMediafileId));
             foreach (Orgkeytermtarget c in ktts)
             {
-                Mediafile? mediafile = dbContext.Mediafiles
-                    .Where(m => m.OfflineId == c.OfflineMediafileId && ! m.Archived)
-                    .FirstOrDefault();
-                if (mediafile != null)
+                if (media.TryGetValue(c.OfflineMediafileId!, out int id))
                 {
                     c.OfflineMediafileId = null;
-                    c.MediafileId = mediafile.Id;
+                    c.MediafileId = id;
                     c.LastModifiedOrigin = "electron";
                     c.DateUpdated = DateTime.UtcNow;
                 }
             }
-            dbContext.Orgkeytermtargets.UpdateRange(ktts);
             _ = dbContext.SaveChanges();
             return true;
         }
@@ -2287,6 +2338,16 @@ namespace SIL.Transcriber.Services
 
             return fileproject == null ? null : ResourceObjectToResource(fileproject, new Project());
         }
+        //The plan a sync file's rows belong to: the ITF file is one project, and every project has one plan.
+        //Uses the project id as written in the file, not GetFileProject, which treats a project whose name or org
+        //changed on the server (ex. a rename) as new (id 0) - its rows still import under the real id.
+        private int SyncFilePlanId(ZipArchive archive)
+        {
+            int projectId = ReadFileProject(archive)?.Id ?? 0;
+            return projectId <= 0 ? 0 : dbContext.Plans
+                .Where(p => p.ProjectId == projectId && !p.Archived && !p.Project.Archived)
+                .Select(p => p.Id).FirstOrDefault();
+        }
         private Project? GetFileProject(ZipArchive archive)
         {
             Project? fileproject = ReadFileProject(archive);
@@ -2574,7 +2635,8 @@ namespace SIL.Transcriber.Services
                 else
                 {
                     //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    mediafile = dbContext.Mediafiles.FirstOrDefault(x => x.OfflineId == m.OfflineId && !x.Archived);
+                    //scoped to the plan: project copy reuses OfflineId (source row id) in each copied plan
+                    mediafile = dbContext.Mediafiles.FirstOrDefault(x => x.PlanId == m.PlanId && x.OfflineId == m.OfflineId && !x.Archived);
                     if (mediafile == null)
                     {
                         if (!Convert.ToBoolean(m.VersionNumber))
@@ -2950,7 +3012,12 @@ namespace SIL.Transcriber.Services
                 int ret = await dbContext.SaveChangesNoTimestampAsync();
                 bool complete = false;
                 if (start == archive.Entries.Count)
-                    complete = UpdateOfflineIds(dtBail);
+                {
+                    int planId = SyncFilePlanId(archive);
+                    if (planId <= 0) //don't return incomplete - the client would keep resuming
+                        Logger.LogWarning("Sync import {File}: no plan for the file's project, offline links not resolved", sFile);
+                    complete = UpdateOfflineIds(dtBail, planId);
+                }
 
                 _ = report.RemoveAll(s => s.Length == 0);
 
@@ -4302,8 +4369,11 @@ namespace SIL.Transcriber.Services
                                         ArtifactTypeId = CheckValidId(m.ArtifactTypeId),
                                         ArtifactCategoryId = CheckValidId(m.ArtifactCategoryId) == null ? null :
                                                      sameOrg ? m.ArtifactCategoryId : GetMappedId(Tables.ArtifactCategorys, mapKey, m.ArtifactCategoryId.ToString()),
+                                        //a resource passage outside the copied plan isn't copied - keep pointing at the original only if it's still live
+                                        //(GetCopiedId, not GetMappedId, which would fall back to the original id without the live check)
                                         ResourcePassageId = CheckValidId(m.ResourcePassageId) == null ? null :
-                                                     GetMappedId(Tables.Passages, mapKey, m.ResourcePassageId?.ToString() ?? ""),
+                                                     GetCopiedId(Tables.Passages, mapKey, m.ResourcePassageId?.ToString() ?? "")
+                                                     ?? OriginalPassageId(m.ResourcePassageId),
                                         RecordedbyUser = m.RecordedbyUser ?? CurrentUser(),
                                         OfflineSourceMediaId = m.SourceMediaId?.ToString(),
                                         OfflineId = m.StringId,
@@ -4517,7 +4587,7 @@ namespace SIL.Transcriber.Services
                 bool complete = ix >= TableOrder.Count;
                 if (complete)
                 {
-                    complete = FixEarlyIds(mapKey, dtBail);
+                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: true);
                 }
                 return new Fileresponse()
                 {
@@ -4543,7 +4613,12 @@ namespace SIL.Transcriber.Services
             }
 
         }
-        private bool FixEarlyIds(string mapKey, DateTime dtBail)
+        private int? OriginalPassageId(int? id) =>
+            id != null && dbContext.Passages.Any(p => p.Id == id && !p.Archived) ? id : null;
+        private int? OriginalSourceMediaId(string? sourceId) =>
+            int.TryParse(sourceId, out int id) && dbContext.Mediafiles.Any(m => m.Id == id && !m.Archived) ? id : null;
+        //sameDatabase: the source ids belong to this database (project copy), not an archive that may come from another server
+        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false)
         {
             //These tables are processed before mediafiles so update their titles now
             //fix the title media for artifact categories
@@ -4586,12 +4661,16 @@ namespace SIL.Transcriber.Services
             //internalization resources from general resource...
             List<Mediafile> mediafiles = [.. dbContext.Copyprojects.Where(c => c.Sourcetable == Tables.Mediafiles && c.Newprojid == mapKey)
                                         .Join(dbContext.Mediafiles, cp => cp.Newid, m => m.Id, (cp, m) => m).Where(m => m.OfflineSourceMediaId != null)];
-            mediafiles.ForEach(m => m.SourceMediaId = GetMappedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId));
+            mediafiles.ForEach(m => m.SourceMediaId = sameDatabase
+                //source media outside the copied plan isn't copied - keep pointing at the original only if it's still live
+                ? GetCopiedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId) ?? OriginalSourceMediaId(m.OfflineSourceMediaId)
+                //archive import: unchanged (GetMappedId falls back to the archive's numeric id)
+                : GetMappedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId));
 
             dbContext.Mediafiles.UpdateRange(mediafiles);
 
             dbContext.SaveChanges();
-            return DateTime.Now <= dtBail && UpdateOfflineIds(dtBail);
+            return DateTime.Now <= dtBail && UpdateOfflineIds(dtBail, GetSingleId(Tables.Plans, mapKey));
         }
 
         public async Task<Fileresponse> ProcessImportCopyFileAsync(
