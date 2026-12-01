@@ -4,6 +4,7 @@ using JsonApiDotNetCore.Queries;
 using JsonApiDotNetCore.Repositories;
 using JsonApiDotNetCore.Resources;
 using Newtonsoft.Json.Linq;
+using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
 using SIL.Transcriber.Repositories;
 using SIL.Transcriber.Utility;
@@ -25,7 +26,9 @@ namespace SIL.Transcriber.Services
         OrganizationService organizationService,
         OrganizationRepository organizationRepository,
         UserRepository userRepository,
-        InvitationRepository repository
+        InvitationRepository repository,
+        AppDbContextResolver contextResolver,
+        IHttpContextAccessor httpContextAccessor
         ) : BaseService<Invitation>(
             repositoryAccessor,
             queryLayerComposer,
@@ -43,6 +46,38 @@ namespace SIL.Transcriber.Services
         readonly private GroupMembershipService GroupMembershipService = groupMembershipService;
         readonly private UserRepository UserRepository = userRepository;
         public CurrentUserRepository CurrentUserRepository { get; } = currentUserRepository;
+        readonly private AppDbContext dbContext = (AppDbContext)contextResolver.GetContext();
+        readonly private HttpContext? HttpContext = httpContextAccessor.HttpContext;
+
+        //only the person invited may change an invitation (accept it) - online, and from a sync file
+        public static bool IsInvitee(string? invitationEmail, User? currentUser) =>
+            (invitationEmail ?? "").Equals(currentUser?.Email ?? "", StringComparison.CurrentCultureIgnoreCase);
+
+        //accepting: the user joins the org (and its all-users group) with the invitation's roles, and the group
+        //the request names - online, and from a sync file
+        public static void Accept(AppDbContext dbContext, HttpContext? HttpContext, User currentUser, Organization org,
+            Invitation invitation, Invitation request)
+        {
+            OrganizationService.JoinOrg(
+                dbContext,
+                HttpContext,
+                org,
+                currentUser,
+                (RoleName)invitation.RoleId,
+                (RoleName)invitation.AllUsersRoleId
+            );
+            if (request.GroupId != null)
+            {
+                request.GroupRoleId ??= (int)RoleName.Transcriber;
+                _ = GroupMembershipService.JoinGroup(
+                    dbContext,
+                    HttpContext,
+                    currentUser.Id,
+                    (int)request.GroupId,
+                    (RoleName)request.GroupRoleId
+                );
+            }
+        }
 
         private static string BuildEmailBody(dynamic strings, Invitation entity)
         {
@@ -78,6 +113,19 @@ namespace SIL.Transcriber.Services
                 .Replace("{{SIL}}", SILorg);
         }
 
+        //the invitation must be saved (its id is in the link) with its Organization loaded
+        public static async Task SendInvitationEmailAsync(Invitation entity)
+        {
+            dynamic strings = JObject.Parse(string.IsNullOrEmpty(entity.Strings) ? "{}" : entity.Strings);
+            string subject =
+                strings["Subject"] ?? "missing subject: Audio Project Manager Invitation";
+            await Email.SendEmailAsync(
+                entity.Email ?? "",
+                subject,
+                BuildEmailBody(strings, entity)
+            );
+        }
+
         public override async Task<Invitation?> CreateAsync(
             Invitation entity,
             CancellationToken cancellationToken
@@ -87,19 +135,14 @@ namespace SIL.Transcriber.Services
                 throw new Exception("Organization must be set");
             try
             {
-                dynamic strings = JObject.Parse(entity.Strings);
+                _ = JObject.Parse(entity.Strings);
 
                 Invitation? dbentity = await base.CreateAsync(entity, cancellationToken);
                 if (dbentity == null)
                     return null;
-
-                string subject =
-                    strings["Subject"] ?? "missing subject: Audio Project Manager Invitation";
-                await Email.SendEmailAsync(
-                    entity.Email,
-                    subject,
-                    BuildEmailBody(strings, dbentity)
-                );
+                dbentity.Strings = entity.Strings;
+                dbentity.Organization ??= entity.Organization;
+                await SendInvitationEmailAsync(dbentity);
                 return dbentity;
             }
             catch (Exception ex)
@@ -124,9 +167,7 @@ namespace SIL.Transcriber.Services
                 return null;
 
             //verify current user is logged in with invitation email
-            if (
-                !(entity.Email ?? oldentity.Email ?? "").Equals(currentUser?.Email ?? "", StringComparison.CurrentCultureIgnoreCase)
-            )
+            if (!IsInvitee(entity.Email ?? oldentity.Email, currentUser))
             {
                 throw new System.Exception(
                     "Unauthorized.  User must be logged in with invitation email: "
@@ -149,21 +190,7 @@ namespace SIL.Transcriber.Services
             )
             {
                 //add the user to the org
-                OrganizationService.JoinOrg(
-                    org,
-                    currentUser,
-                    (RoleName)oldentity.RoleId,
-                    (RoleName)oldentity.AllUsersRoleId
-                );
-                if (entity.GroupId != null)
-                {
-                    entity.GroupRoleId ??= (int)RoleName.Transcriber;
-                    _ = GroupMembershipService.JoinGroup(
-                        currentUser.Id,
-                        (int)entity.GroupId,
-                        (RoleName)entity.GroupRoleId
-                    );
-                }
+                Accept(dbContext, HttpContext, currentUser, org, oldentity, entity);
                 //update the user so all other users in the new org get the user downloaded with the next datachange
                 UserRepository.Refresh(currentUser);
             }

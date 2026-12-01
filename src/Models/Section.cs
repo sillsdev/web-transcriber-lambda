@@ -1,6 +1,7 @@
 ﻿using JsonApiDotNetCore.Resources.Annotations;
 using Newtonsoft.Json.Linq;
 using SIL.Transcriber.Data;
+using SIL.Transcriber.Utility;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace SIL.Transcriber.Models
@@ -11,7 +12,7 @@ namespace SIL.Transcriber.Models
         public Section() : base()
         {
             Name = "";
-            PublishTo = "{}";
+            PublishTo = PublishDestinations.None;
         }
 
         public Section UpdateFrom(JToken item)
@@ -26,7 +27,7 @@ namespace SIL.Transcriber.Models
             Published = bool.TryParse(item["published"]?.ToString() ?? "false", out bool trybool)
 && trybool;
 
-            PublishTo = item["publishTo"]?.ToString() ?? "{}";
+            PublishTo = item["publishTo"]?.ToString() ?? PublishDestinations.None;
             TitleMediafileId = int.TryParse(item["titlemediafile"]?.ToString() ?? "", out tryint)
                 ? tryint
                 : null;
