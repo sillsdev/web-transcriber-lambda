@@ -18,7 +18,6 @@ using System.Text.RegularExpressions;
 using System.Web;
 using System.Xml.Linq;
 using static SIL.Transcriber.Utility.EnvironmentHelpers;
-using static SIL.Transcriber.Utility.Extensions.ObjectExtensions;
 using static SIL.Transcriber.Utility.ResourceHelpers;
 
 namespace SIL.Transcriber.Services
@@ -122,7 +121,7 @@ namespace SIL.Transcriber.Services
             return entity.S3Folder?.TrimEnd('/') ?? PlanRepository.DirectoryName(entity.Plan?.Id ?? entity.PlanId);
         }
 
-        public string? GetAudioUrl(Mediafile mf)
+        public string? GetPutUrl(Mediafile mf)
         {
             if (mf.S3File != null)
             {
@@ -381,7 +380,7 @@ namespace SIL.Transcriber.Services
                 {
                     resource.S3File = GetNewFileNameAsync(resource).Result;
                 }
-                resource.AudioUrl = GetAudioUrl(resource);
+                resource.AudioUrl = GetPutUrl(resource);
             }
             Mediafile? created = await base.CreateAsync(resource, cancellationToken);
             //overlapping retries can both miss the check above and both insert.
@@ -414,11 +413,16 @@ namespace SIL.Transcriber.Services
                     .OrderBy(x => x.Id)
                     .FirstOrDefault();
         }
+        public async Task<Mediafile?> GetFreshPut(int id)
+        {
+            Mediafile? mf = MyRepository.Get(id);
+            return mf == null ? null : WithFreshAudioUrl(mf);
+        }
         //a retrying client likely never uploaded the file, so give it a fresh signed PUT url
         private Mediafile WithFreshAudioUrl(Mediafile mf)
         {
             if (!mf.ContentType?.StartsWith("text") ?? true)
-                mf.AudioUrl = GetAudioUrl(mf);
+                mf.AudioUrl = GetPutUrl(mf);
             return mf;
         }
         #region AI

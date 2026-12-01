@@ -74,7 +74,14 @@ namespace SIL.Transcriber.Controllers
             Mediafile? response = _service.GetFileSignedUrl(id);
             return Ok(response);
         }
+        [Authorize]
+        [HttpGet("{id}/puturl")]
+        public async Task<IActionResult> GetPutUrl([FromRoute] int id)
+        {
 
+            Mediafile? response = await _service.GetFreshPut(id);
+            return Ok(response);
+        }
         [AllowAnonymous]
         [HttpGet("{id}/file")]
         public async Task<IActionResult> GetFileDirect([FromRoute] int id)
