@@ -346,7 +346,21 @@ public class OfflineDataServiceTests
             dbContext.Mediafiles.AddRange(
                 new Mediafile { Id = 3503, PlanId = 3502, PassageId = 3506, ContentType = "text/plain", OriginalFile = "outside-source.txt", Transcription = "outside" },
                 new Mediafile { Id = 3504, PlanId = 3202, ContentType = "text/plain", OriginalFile = "uses-outside-source.txt", Transcription = "uses outside", SourceMediaId = 3503, ResourcePassageId = 3506 });
+            // ...and one whose outside source and resource passage are archived - the copy must not point at them
+            Passage archivedPassage = new() { Id = 3507, Title = "Archived Outside Passage", Book = "GEN", Reference = "2:2", State = "approved", Sequencenum = 2, SectionId = 3505, PassagetypeId = 1 };
+            Mediafile archivedSource = new() { Id = 3508, PlanId = 3502, PassageId = 3507, ContentType = "text/plain", OriginalFile = "archived-source.txt", Transcription = "archived" };
+            dbContext.Passages.Add(archivedPassage);
+            dbContext.Mediafiles.AddRange(archivedSource,
+                new Mediafile { Id = 3509, PlanId = 3202, ContentType = "text/plain", OriginalFile = "uses-archived-source.txt", Transcription = "uses archived", SourceMediaId = 3508, ResourcePassageId = 3507 });
             await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            // AppDbContext forces Archived=false on insert, so archive afterwards. Not via Remove: EF would null
+            // 3509's SourceMediaId/ResourcePassageId as soon as their principals are removed.
+            archivedSource.Archived = true;
+            archivedPassage.Archived = true;
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            Mediafile usesArchivedSource = dbContext.Mediafiles.Single(m => m.Id == 3509);
+            Assert.Equal(3508, usesArchivedSource.SourceMediaId);
+            Assert.Equal(3507, usesArchivedSource.ResourcePassageId);
         }
 
         await using (AsyncServiceScope copyScope = provider.CreateAsyncScope())
@@ -403,6 +417,11 @@ public class OfflineDataServiceTests
             Assert.Equal(3506, usesOutside.ResourcePassageId);
             Assert.Single(dbContext.Mediafiles, media => media.OriginalFile == "outside-source.txt");
             Assert.Single(dbContext.Passages, passage => passage.Title == "Outside Passage");
+
+            // archived originals aren't linked
+            Mediafile usesArchived = dbContext.Mediafiles.Single(media => media.PlanId == copiedPlan.Id && media.OriginalFile == "uses-archived-source.txt");
+            Assert.Null(usesArchived.SourceMediaId);
+            Assert.Null(usesArchived.ResourcePassageId);
         }
     }
 
