@@ -106,7 +106,6 @@ namespace SIL.Transcriber.Services
         TimeSpan SlowestMediaCopy = TimeSpan.Zero;
         IdMap? UserMap = null;
         private readonly Dictionary<string, IdMap> MappedIdCache = [];
-        private readonly List<string> UsersToInvite = [];
 
         private User? CurrentUser()
         {
@@ -209,18 +208,21 @@ namespace SIL.Transcriber.Services
             return s != null && AddStreamEntry(zipArchive, s, dir, newName);
         }
 
+        //one shared client; a dead avatar/logo url must not stall an export for the default 100s
+        private static readonly HttpClient ExportHttpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
         private static async Task<Stream?> GetStreamFromUrlAsync(string url)
         {
             try
             {
-                using HttpClient client = new ();
-                using HttpResponseMessage response = await client.GetAsync(
+                using HttpResponseMessage response = await ExportHttpClient.GetAsync(
                     url,
                     HttpCompletionOption.ResponseHeadersRead
                 );
+                if (!response.IsSuccessStatusCode)
+                    return null;
                 using Stream streamToReadFrom = await response.Content.ReadAsStreamAsync();
                 MemoryStream mem = new ();
-                streamToReadFrom.CopyTo(mem);
+                await streamToReadFrom.CopyToAsync(mem);
                 mem.Position = 0;
                 return mem;
             }
@@ -245,18 +247,20 @@ namespace SIL.Transcriber.Services
 
         private static void AddUserAvatars(ZipArchive zipArchive, List<User> users)
         {
-            users.ForEach(u => {
-                if (!string.IsNullOrEmpty(u.AvatarUrl))
-                {
-                    _ = AddStreamEntry(
-                        zipArchive,
-                        u.AvatarUrl,
-                        "avatars/",
-                        u.Id.ToString() + u.FamilyName + ".png"
-                    );
-                    //u.AvatarUrl = "avatars/" + u.Id.ToString() + u.FamilyName + ".png";
-                }
-            });
+            //download in parallel (a few at a time), then add to the zip one at a time
+            List<User> withAvatar = [.. users.Where(u => !string.IsNullOrEmpty(u.AvatarUrl)).DistinctBy(u => u.Id)];
+            using SemaphoreSlim gate = new(8);
+            Stream?[] avatars = Task.WhenAll(withAvatar.Select(async u =>
+            {
+                await gate.WaitAsync();
+                try { return await GetStreamFromUrlAsync(u.AvatarUrl!); }
+                finally { gate.Release(); }
+            })).Result;
+            for (int i = 0; i < withAvatar.Count; i++)
+            {
+                if (avatars[i] is Stream s)
+                    _ = AddStreamEntry(zipArchive, s, "avatars/", withAvatar[i].Id.ToString() + withAvatar[i].FamilyName + ".png");
+            }
         }
         private void AddUsersToOrg(int orgid, string mapKey)
         {
@@ -279,23 +283,6 @@ namespace SIL.Transcriber.Services
                 }
             }
             dbContext.SaveChanges();
-        }
-        private void InviteUserToOrg(int orgid, string email)
-        {
-            if (!dbContext.Invitations.Where(i => i.OrganizationId == orgid && i.Email == email).Any())
-            {
-                int member = dbContext.Roles.Where(r => r.Rolename == RoleName.Member).FirstOrDefault()?.Id ?? 5;
-                Invitation i = new ()
-                {
-                    RoleId = member,
-                    OrganizationId = orgid,
-                    Email = email,
-                    AllUsersRoleId = member,
-                    LoginLink = "https://app-dev.audioprojectmanager.org", //doesn't matter because we aren't actually sending the email
-                    InvitedBy=CurrentUser()?.Email ?? "sara_hentzel@sil.org"
-                };
-                dbContext.Invitations.Add(i);
-            }
         }
         private void AddUsersToGroup(int grpid, string mapKey)
         {
@@ -419,20 +406,22 @@ namespace SIL.Transcriber.Services
         private bool CheckAdd<TResource>(
             int check,
             DateTime dtBail,
+            int callStart,
             ref int completed,
             ZipArchive zipArchive,
             string table,
-            List<TResource> list
+            Func<List<TResource>> list
         ) where TResource : class, IIdentifiable
         {
-            //Logger.LogInformation("{check} : {dt} {dtBail}", check, DateTime.Now, dtBail);
-            if (DateTime.Now > dtBail)
+            //a step already written by an earlier call costs nothing (and must not eat this call's time)
+            if (completed > check)
+                return true;
+            //always do the first pending step of a call, even if setup used up the time,
+            //otherwise a slow setup means the export never moves forward
+            if (DateTime.Now > dtBail && check != callStart)
                 return false;
-            if (completed <= check)
-            {
-                AddJsonEntry(zipArchive, table, list);
-                completed++;
-            }
+            AddJsonEntry(zipArchive, table, list());
+            completed++;
             return true;
         }
 
@@ -727,6 +716,8 @@ namespace SIL.Transcriber.Services
         {
             //expecting template to have
             //{BOOK}{SECT}{TITLE}{PASS}{REF}{VERS}
+            if (nameTemplate == null) //don't look anything up (2 db round trips per media) when we won't use it
+                return m.S3File ?? "";
             Passage? passage = dbContext.Passages.Find(m.PassageId??0);
             Section? section = dbContext.Sections.Find(passage?.SectionId??0);
 
@@ -769,15 +760,29 @@ namespace SIL.Transcriber.Services
                 name = "S" + section.Sequencenum.ToString().PadLeft(3, '0') + (flat ? "" : "_P" + passage.Sequencenum.ToString().PadLeft(3, '0'));
             return FileName.CleanFileName(name) + Path.GetExtension(m.S3File);
         }
+        //DirectoryName(mediafile) loads the plan, project and org each time - remember it per plan
+        private string CachedDirectoryName(Mediafile m, Dictionary<int, string> byPlan)
+        {
+            if (m.S3Folder != null)
+                return m.S3Folder.TrimEnd('/');
+            int planId = m.Plan?.Id ?? m.PlanId;
+            if (!byPlan.TryGetValue(planId, out string? dir))
+            {
+                dir = mediaService.DirectoryName(m);
+                byPlan[planId] = dir;
+            }
+            return dir;
+        }
         private void AddAttachedMedia(ZipArchive zipArchive, List<Mediafile> mediafiles, string? nameTemplate)
         {
+            Dictionary<int, string> dirByPlan = [];
             mediafiles.ForEach(m => {
                 //S3File has just the filename
                 //AudioUrl has the signed GetUrl which has the path + filename as url (so spaces changed etc) + signed stuff
                 //change the audioUrl to have the offline path + filename
                 //change the s3File to have the onlinepath + filename
                 m.AudioUrl = "media/" + NameFromTemplate(m, nameTemplate);
-                m.S3File = mediaService.DirectoryName(m) + "/" + m.S3File;
+                m.S3File = CachedDirectoryName(m, dirByPlan) + "/" + m.S3File;
             });
 
             AddJsonEntry(zipArchive, "attachedmediafiles", mediafiles);
@@ -933,6 +938,7 @@ namespace SIL.Transcriber.Services
                 .Where(s => s.PassageId != null)
                 .ToDictionary(s => (int)s.PassageId!, s => s);
 
+            Dictionary<int, string> dirByPlan = [];
             foreach (
                 Mediafile mf in resourcemediafiles.ToList().Where(m => m.ResourcePassageId != null)
             )
@@ -942,7 +948,7 @@ namespace SIL.Transcriber.Services
                     mf.AudioUrl = _S3Service
                         .SignedUrlForGet(
                             res.S3File,
-                            mediaService.DirectoryName(res),
+                            CachedDirectoryName(res, dirByPlan),
                             res.ContentType ?? ""
                         )
                         .Message;
@@ -992,9 +998,32 @@ namespace SIL.Transcriber.Services
                                 .Concat([.. sharedNoteMedia])
                                 .Concat([.. bibleMedia])
                                 .Concat([.. bibleisoMedia])
-                                .Distinct().OrderBy(m => m.Id)];
-
-            return myMedia;
+                                .DistinctBy(m => m.Id)];
+            myMedia.AddRange(ReferencedSourceMedia(myMedia));
+            return [.. myMedia.OrderBy(m => m.Id)];
+        }
+        //media that the exported media points to (SourceMedia, RenderSourceMedia) must be exported too,
+        //otherwise the import has nothing to map those ids to
+        private List<Mediafile> ReferencedSourceMedia(List<Mediafile> media)
+        {
+            HashSet<int> have = [.. media.Select(m => m.Id)];
+            List<Mediafile> added = [];
+            List<Mediafile> current = media;
+            //follow chains (source of a source) but don't loop forever
+            for (int depth = 0; depth < 5 && current.Count > 0; depth++)
+            {
+                List<int> missing = [.. current
+                    .SelectMany(m => new[] { m.SourceMediaId, m.RenderSourceMediaId })
+                    .Where(id => id != null && !have.Contains((int)id))
+                    .Select(id => (int)id!)
+                    .Distinct()];
+                if (missing.Count == 0)
+                    break;
+                current = [.. dbContext.MediafilesData.Where(m => missing.Contains(m.Id) && !m.Archived)];
+                current.ForEach(m => have.Add(m.Id));
+                added.AddRange(current);
+            }
+            return added;
         }
         public Fileresponse ExportProjectPTF(int projectId, int start)
         {
@@ -1002,7 +1031,9 @@ namespace SIL.Transcriber.Services
             const string ext = ".ptf";
             int startNext = start;
             //give myself 15 seconds to get as much as I can...
-            DateTime dtBail = DateTime.Now.AddSeconds(15);
+            //15s, or less if a cold start already used some of the lambda's 29s: a step started just before
+            //the cutoff can take several seconds (media batches may run 8s past it), so keep 14s in reserve
+            DateTime dtBail = BailTime(15, 14);
 
             IQueryable<Project> projects = dbContext.Projects.Where(p => p.Id == projectId);
             Project project = projects.First();
@@ -1032,32 +1063,35 @@ namespace SIL.Transcriber.Services
                 IQueryable<VWProject> sharednotes = dbContext.VWProjects.Where(x => x.ProjectId == project.Id && x.SharedResourceId != null);
                 IQueryable<Note> supportingNotes = dbContext.Notes
                     .Join(sharednotes, n => n.ResourceId, sn => sn.SharedResourceId, (n, sn) => n);
-                List<int> supportingSharedResourceIds = [.. sharednotes.Select(n => n.SharedResourceId ?? 0).Distinct()];
-                supportingSharedResourceIds.AddRange([.. supportingNotes.Select(n => n.ResourceId ?? 0).Distinct()]);
-                List<int> supportingCategoryIds = [.. dbContext.SharedresourcesData
-                    .Where(sr => !sr.Archived && sr.ArtifactCategoryId != null && supportingSharedResourceIds.Contains(sr.Id))
-                    .Select(sr => sr.ArtifactCategoryId ?? 0)
-                    .Distinct()];
-                List<int> supportingOrgIds = [];
-                //notes are only shared within one organization so we don't need to check those
-                supportingOrgIds.AddRange([.. dbContext.Organizations
-                    .Where(o => !o.Archived && o.Name == "BibleMedia")
-                    .Select(o => o.Id)]);
-                supportingOrgIds.AddRange([.. dbContext.Artifactcategorys
-                    .Where(ac => !ac.Archived && supportingCategoryIds.Contains(ac.Id))
-                    .Select(ac => ac.OrganizationId)
-                    .Where(oid => oid != null && oid != project.OrganizationId)
-                    .Select(oid => oid ?? 0)
-                    .Distinct()]);
+                //everything below is only queried when a step in this call needs it - a resumed call must not
+                //spend its time budget on setup for steps that are already in the file
+                List<int>? supportingCategoryIdList = null;
+                List<int> supportingCategoryIds()
+                {
+                    if (supportingCategoryIdList == null)
+                    {
+                        List<int> supportingSharedResourceIds = [.. sharednotes.Select(n => n.SharedResourceId ?? 0).Distinct()];
+                        supportingSharedResourceIds.AddRange([.. supportingNotes.Select(n => n.ResourceId ?? 0).Distinct()]);
+                        supportingCategoryIdList = [.. dbContext.SharedresourcesData
+                            .Where(sr => !sr.Archived && sr.ArtifactCategoryId != null && supportingSharedResourceIds.Contains(sr.Id))
+                            .Select(sr => sr.ArtifactCategoryId ?? 0)
+                            .Distinct()];
+                    }
+                    return supportingCategoryIdList;
+                }
                 IQueryable<Intellectualproperty>? ip = OrgIPs(primaryOrg);
                 IQueryable<Plan> plans = projects
                     .Join(dbContext.PlansData, p => p.Id, pl => pl.ProjectId, (p, pl) => pl)
                     .Where(x => !x.Archived);
-                IQueryable<Artifactcategory> categories = dbContext.Artifactcategorys.Where(a =>
+                IQueryable<Artifactcategory> categories()
+                {
+                    List<int> categoryIds = supportingCategoryIds();
+                    return dbContext.Artifactcategorys.Where(a =>
                                     (   a.OrganizationId == null
                                         || a.OrganizationId == project.OrganizationId
-                                        || supportingCategoryIds.Contains(a.Id)
+                                        || categoryIds.Contains(a.Id)
                                     ) && !a.Archived);
+                }
 
                 IQueryable<Orgkeytermtarget> orgkeytermtargets = dbContext.OrgKeytermTargetsData.Where(
                                 a => (a.OrganizationId == project.OrganizationId) && !a.Archived
@@ -1068,16 +1102,43 @@ namespace SIL.Transcriber.Services
                 IQueryable<Sectionresource> sectionresources = SectionResources(sections);
                 IQueryable<Bible> orgBibles = dbContext.Organizationbibles.Where(om => om.OrganizationId == project.OrganizationId && !om.Archived)
                     .Join(dbContext.BiblesData.Where(b => !b.Archived), ob => ob.BibleId, b => b.Id, (ob, b) => b);
-                List<Mediafile> mediafiles = ProjectMedia(orgkeytermtargets, categories,
+                //ProjectMedia is expensive (PlanSourceMedia signs urls and saves) - only build it in a call that has a step needing it
+                List<Mediafile>? projectMedia = null;
+                List<Mediafile> mediafiles() => projectMedia ??= ProjectMedia(orgkeytermtargets, categories(),
                     sectionresources, ip, plans, supportingNotes, orgBibles);
-                List<int> planIds = [.. mediafiles.Select(m => m.PlanId).Distinct()];
-                IQueryable<Plan> supportingPlans = dbContext.PlansData.Where(p => planIds.Contains(p.Id) && p.ProjectId != project.Id);
-                List<int> projIds = [.. supportingPlans.Select(p => p.ProjectId)];
-                IQueryable<Project> supportingProjects = dbContext.ProjectsData.Where(p => projIds.Contains(p.Id));
-                supportingOrgIds.AddRange([.. supportingProjects
-                    .Select(p => p.OrganizationId)
-                    .Where(oid => oid != project.OrganizationId)
-                    .Distinct()]);
+                List<int>? planIds = null;
+                IQueryable<Plan> supportingPlans()
+                {
+                    planIds ??= [.. mediafiles().Select(m => m.PlanId).Distinct()];
+                    return dbContext.PlansData.Where(p => planIds.Contains(p.Id) && p.ProjectId != project.Id);
+                }
+                IQueryable<Project> supportingProjects()
+                {
+                    List<int> projIds = [.. supportingPlans().Select(p => p.ProjectId)];
+                    return dbContext.ProjectsData.Where(p => projIds.Contains(p.Id));
+                }
+                //supporting orgs depend on the supporting projects, which need the (slow) project media list,
+                //so they're written with the supportingprojects step rather than in the setup call
+                List<Organization> supportingOrgs(List<Project> supportingProjectList)
+                {
+                    List<int> supportingOrgIds = [];
+                    //notes are only shared within one organization so we don't need to check those
+                    supportingOrgIds.AddRange([.. dbContext.Organizations
+                        .Where(o => !o.Archived && o.Name == "BibleMedia")
+                        .Select(o => o.Id)]);
+                    List<int> categoryIds = supportingCategoryIds();
+                    supportingOrgIds.AddRange([.. dbContext.Artifactcategorys
+                        .Where(ac => !ac.Archived && categoryIds.Contains(ac.Id))
+                        .Select(ac => ac.OrganizationId)
+                        .Where(oid => oid != null && oid != project.OrganizationId)
+                        .Select(oid => oid ?? 0)
+                        .Distinct()]);
+                    supportingOrgIds.AddRange([.. supportingProjectList
+                        .Select(p => p.OrganizationId)
+                        .Where(oid => oid != project.OrganizationId)
+                        .Distinct()]);
+                    return [.. dbContext.Organizations.Where(o => supportingOrgIds.Contains(o.Id))];
+                }
                 if (start == 0)
                 {
                     Dictionary<string, string> fonts = new()
@@ -1104,12 +1165,10 @@ namespace SIL.Transcriber.Services
                         dbContext.Workflowsteps.ToList()
                     );
                     //org
-                    List<Organization> supportingOrgs = [.. dbContext.Organizations.Where(o => supportingOrgIds.Contains(o.Id))];
                     List<Organization> primaryOrgAsList = [.. primaryOrg];
 
                     AddOrgLogos(zipArchive, primaryOrgAsList);
                     AddJsonEntry(zipArchive, Tables.Organizations, primaryOrgAsList);
-                    AddJsonEntry(zipArchive, "supportingorgs", supportingOrgs);
 
                     //groups
                     IQueryable<Group> groups = dbContext.GroupsData.Join(
@@ -1126,13 +1185,9 @@ namespace SIL.Transcriber.Services
                             (g, gm) => gm
                         )
                         .Where(gm => !gm.Archived)];
-                    IEnumerable<User> users = gms.Join(
-                            dbContext.Users,
-                            gm => gm.UserId,
-                            u => u.Id,
-                            (gm, u) => u
-                        )
-                        .Where(x => !x.Archived);
+                    //query by id - joining the in-memory list to dbContext.Users pulled the whole Users table into memory
+                    List<int> memberUserIds = [.. gms.Select(gm => gm.UserId).Distinct()];
+                    List<User> userList = [.. dbContext.Users.Where(u => memberUserIds.Contains(u.Id) && !u.Archived)];
 
                     foreach (string? font in gms.Where(gm => gm.Font != null).Select(gm => gm.Font))
                     {
@@ -1149,8 +1204,6 @@ namespace SIL.Transcriber.Services
                             fonts[font] = ""; //add it if it's not there
                     }
                     AddFonts(zipArchive, fonts.Keys);
-                    //users
-                    List<User> userList = [..users];
                     AddUserAvatars(zipArchive, userList);
 
                     AddJsonEntry(
@@ -1168,15 +1221,9 @@ namespace SIL.Transcriber.Services
                     AddJsonEntry(zipArchive, Tables.Users, userList);
 
                     //organizationmemberships
-                    IEnumerable<Organizationmembership> orgmems = users
-                        .Join(
-                            dbContext.Organizationmemberships,
-                            u => u.Id,
-                            om => om.UserId,
-                            (u, om) => om
-                        )
-                        .Where(om => om.OrganizationId == project.OrganizationId && !om.Archived);
-                    AddJsonEntry(zipArchive, Tables.OrganizationMemberships, orgmems.ToList());
+                    List<Organizationmembership> orgmems = [.. dbContext.Organizationmemberships
+                        .Where(om => memberUserIds.Contains(om.UserId) && om.OrganizationId == project.OrganizationId && !om.Archived)];
+                    AddJsonEntry(zipArchive, Tables.OrganizationMemberships, orgmems);
 
                     //projects
                     AddJsonEntry(zipArchive, Tables.Projects, projects.ToList());
@@ -1188,10 +1235,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             1,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.ProjectIntegrations,
-                            projects
+                            () => projects
                                 .Join(
                                     dbContext.ProjectintegrationsData,
                                     p => p.Id,
@@ -1208,10 +1256,16 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             2,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             "supportingprojects",
-                            supportingProjects.ToList()
+                            () =>
+                            {
+                                List<Project> supportingProjectList = [.. supportingProjects()];
+                                AddJsonEntry(zipArchive, "supportingorgs", supportingOrgs(supportingProjectList));
+                                return supportingProjectList;
+                            }
                         )
                     )
                         break;
@@ -1219,10 +1273,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             3,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Plans,
-                            plans.Concat(supportingPlans).ToList()
+                            () => plans.Concat(supportingPlans()).ToList()
                         )
                     )
                         break;
@@ -1245,10 +1300,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             4,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Sections,
-                            sections.Concat(supportingSections).ToList()
+                            () => sections.Concat(supportingSections).ToList()
                         )
                     )
                         break;
@@ -1257,10 +1313,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             5,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Passages,
-                            passages.ToList().Concat(supportingPassages).ToList()
+                            () => passages.ToList().Concat(supportingPassages).ToList()
                         )
                     )
                         break;
@@ -1275,10 +1332,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             6,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.PassageStateChanges,
-                            passagestatechanges.ToList()
+                            () => passagestatechanges.ToList()
                         )
                     )
                         break;
@@ -1287,10 +1345,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             7,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Mediafiles,
-                            mediafiles.OrderBy(m => m.Id).ToList()
+                            () => mediafiles().OrderBy(m => m.Id).ToList()
                         )
                     )
                         break;
@@ -1299,10 +1358,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             8,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.ArtifactCategorys,
-                            categories.ToList()
+                            () => categories().ToList()
                         )
                     )
                         break;
@@ -1310,10 +1370,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             9,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.ArtifactTypes,
-                            dbContext.Artifacttypes.ToList()
+                            () => dbContext.Artifacttypes.ToList()
                         )
                     )
                         break;
@@ -1321,10 +1382,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             10,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrgWorkflowSteps,
-                            dbContext.OrgworkflowstepsData
+                            () => dbContext.OrgworkflowstepsData
                                 .Where(
                                     a => (a.OrganizationId == project.OrganizationId) && !a.Archived
                                 )
@@ -1337,10 +1399,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             11,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Discussions,
-                            discussions.ToList()
+                            () => discussions.ToList()
                         )
                     )
                         break;
@@ -1348,10 +1411,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             12,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Comments,
-                            dbContext.Comments
+                            () => dbContext.Comments
                                 .Join(discussions, c => c.DiscussionId, d => d.Id, (c, d) => c)
                                 .Where(x => !x.Archived)
                                 .ToList()
@@ -1363,10 +1427,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             13,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.SectionResources,
-                            sectionresources.ToList()
+                            () => sectionresources.ToList()
                         )
                     )
                         break;
@@ -1374,10 +1439,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             14,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.SectionResourceUsers,
-                            sectionresources
+                            () => sectionresources
                                 .Join(
                                     dbContext.Sectionresourceusers,
                                     r => r.Id,
@@ -1398,10 +1464,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             15,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrgKeyTerms,
-                            orgkeyterms.ToList()
+                            () => orgkeyterms.ToList()
                         )
                     )
                         break;
@@ -1409,10 +1476,11 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             16,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrgKeyTermReferences,
-                            dbContext.OrgKeytermReferencesData
+                            () => dbContext.OrgKeytermReferencesData
                                 .Join(orgkeyterms, r => r.OrgkeytermId, k => k.Id, (r, k) => r)
                                 .ToList()
                         )
@@ -1423,28 +1491,36 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             17,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrgKeyTermTargets,
-                            orgkeytermtargets.ToList()
+                            () => orgkeytermtargets.ToList()
                         )
                     )
                         break;
-                    List<int> srIds = [..sharednotes.Select(n => n.SharedResourceId??0).Distinct()];
-                    srIds.AddRange([.. supportingNotes.Select(n => n.ResourceId ?? 0).Distinct()]);
-                    //add non-shared resources that are attached to passages in this project
-                    srIds.AddRange([.. dbContext.Sharedresources.Join(passages, sr => sr.PassageId, p => p.Id, (sr, p) => sr.Id)]);
-
-                    IQueryable<Sharedresource>? sharedresources = dbContext.SharedresourcesData
-                                    .Where(a => !a.Archived && srIds.Contains(a.Id));
+                    //only look these up in a call that still has the shared resource steps to do
+                    List<int>? srIds = null;
+                    IQueryable<Sharedresource> sharedresources()
+                    {
+                        if (srIds == null)
+                        {
+                            srIds = [.. sharednotes.Select(n => n.SharedResourceId ?? 0).Distinct()];
+                            srIds.AddRange([.. supportingNotes.Select(n => n.ResourceId ?? 0).Distinct()]);
+                            //add non-shared resources that are attached to passages in this project
+                            srIds.AddRange([.. dbContext.Sharedresources.Join(passages, sr => sr.PassageId, p => p.Id, (sr, p) => sr.Id)]);
+                        }
+                        return dbContext.SharedresourcesData.Where(a => !a.Archived && srIds.Contains(a.Id));
+                    }
                     if (
                         !CheckAdd(
                             18,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.SharedResources,
-                            sharedresources.ToList()
+                            () => sharedresources().ToList()
                         )
                     )
                         break;
@@ -1452,11 +1528,12 @@ namespace SIL.Transcriber.Services
                         !CheckAdd(
                             19,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.SharedResourceReferences,
-                            dbContext.SharedresourcereferencesData
-                                .Join(sharedresources, r => r.SharedResourceId, k => k.Id, (r, k) => r)
+                            () => dbContext.SharedresourcereferencesData
+                                .Join(sharedresources(), r => r.SharedResourceId, k => k.Id, (r, k) => r)
                                 .ToList()
                         )
                     )
@@ -1468,20 +1545,22 @@ namespace SIL.Transcriber.Services
                        !CheckAdd(
                            20,
                            dtBail,
+                           start,
                            ref startNext,
                            zipArchive,
                            Tables.OrganizationSchemes,
-                           schemes.ToList()
+                           () => schemes.ToList()
                        )
                    )
                         break;
                     if (!CheckAdd(
                             21,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrganizationSchemeSteps,
-                            dbContext.Organizationschemesteps
+                            () => dbContext.Organizationschemesteps
                                 .Join(schemes, ss => ss.OrganizationschemeId, s => s.Id, (ss, s) => ss)
                                 .Where(ss => !ss.Archived)
                                 .ToList()
@@ -1491,10 +1570,11 @@ namespace SIL.Transcriber.Services
                     if (!CheckAdd(
                             22,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Graphics,
-                             dbContext.GraphicsData.Where(g =>
+                             () => dbContext.GraphicsData.Where(g =>
                                     g.OrganizationId == project.OrganizationId
                                     && !g.Archived
                                     && (
@@ -1509,20 +1589,22 @@ namespace SIL.Transcriber.Services
                     if (!CheckAdd(
                             23,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.OrganizationBibles,
-                             dbContext.OrganizationbiblesData.Where(om => om.OrganizationId == project.OrganizationId && !om.Archived).ToList()
+                             () => dbContext.OrganizationbiblesData.Where(om => om.OrganizationId == project.OrganizationId && !om.Archived).ToList()
                         )
                     )
                         break;
                     if (!CheckAdd(
                             24,
                             dtBail,
+                            start,
                             ref startNext,
                             zipArchive,
                             Tables.Bibles,
-                             orgBibles.ToList()
+                             () => orgBibles.ToList()
                         ))
                         break;
                     //Now I need the media list of just those files to download...
@@ -1535,8 +1617,14 @@ namespace SIL.Transcriber.Services
 
                     //if (!AddMediaEaf(20, dtBail, ref startNext, zipArchive, vernmediafiles.ToList(), null))
                     //    break;
-                    startNext++; //instead of eaf
-                    AddAttachedMedia(zipArchive, [.. AttachedMedia(mediafiles)], null);
+                    //last step (was eaf): the media manifest. ProjectMedia can be slow, so give it its own call if we're out of time
+                    if (startNext <= LAST_ADD)
+                    {
+                        if (DateTime.Now > dtBail && startNext != start)
+                            break;
+                        AddAttachedMedia(zipArchive, [.. AttachedMedia(mediafiles())], null);
+                        startNext++;
+                    }
                 } while (false);
             }
             Fileresponse response = WriteMemoryStream(ms, fileName, startNext, ext);
@@ -1765,10 +1853,11 @@ namespace SIL.Transcriber.Services
         }
         public async Task<Fileresponse> ImportCopyFileIntoOrgAsync(int org, string sFile, int start, string? mapKey)
         {
-            S3Response response = await _S3Service.ReadObjectDataAsync(sFile, "imports");
+            //each call only needs a few entries - read them with byte ranges instead of downloading the whole .ptf every call
+            S3Response response = await _S3Service.ReadObjectDataAsync(sFile, "imports", rangeRead: true);
             if (response.FileStream == null)
                 return FileNotFound(sFile);
-            ZipArchive archive = new(response.FileStream);
+            using ZipArchive archive = new(response.FileStream);
             return await ProcessImportCopyFileAsync(archive, org, sFile, start, mapKey);
 
         }
@@ -1798,26 +1887,6 @@ namespace SIL.Transcriber.Services
                 ContentType = contentType,
                 Startindex = ""
             };
-        }
-
-        private async Task<bool> CopyMediafile(string? originalS3File, int originalPlan, Mediafile? target)
-        {
-            if (originalS3File != null && target?.S3File != null)
-            {
-                string folder = mediaService.DirectoryName(originalPlan);
-                S3Response response = await _S3Service.CopyFile(originalS3File, target.S3File, folder, mediaService.DirectoryName(target));
-                if (response.Status == HttpStatusCode.OK)
-                {
-                    target.AudioUrl = _S3Service.SignedUrlForGet(
-                                    target.S3File ?? "",
-                                    mediaService.DirectoryName(target),
-                                    target.ContentType ?? ""
-                                )
-                                .Message;
-                    return true;
-                }
-            }
-            return false;
         }
 
         private async Task CopyMediaFile(string originalS3File, Mediafile m, ZipArchive archive)
@@ -2198,13 +2267,15 @@ namespace SIL.Transcriber.Services
                         object? value = ((JsonElement)row.Value).Deserialize(
                             myTypeAttribute.Property.PropertyType
                         );
-                        bool isIdAttribute = myTypeAttribute.Property.PropertyType == typeof(int?)
+                        //required (int) ids too - e.g. sectionresource.section-id, whose relationship isn't in the file
+                        bool nullableId = myTypeAttribute.Property.PropertyType == typeof(int?);
+                        bool isIdAttribute = (nullableId || myTypeAttribute.Property.PropertyType == typeof(int))
                             && myTypeAttribute.PublicName.EndsWith("-id", StringComparison.Ordinal);
                         if (isIdAttribute)
                         {
                             if (value is int mappedIdCandidate)
                             {
-                                if (mappedIdCandidate < 0)
+                                if (mappedIdCandidate < 0 && nullableId)
                                     value = null;
                                 if (!string.IsNullOrEmpty(mapKey) && mappedIdCandidate > 0)
                                 {
@@ -2215,7 +2286,7 @@ namespace SIL.Transcriber.Services
                                     if (relationshipAttribute != null)
                                     {
                                         int? mappedId = GetMappedId(relationshipAttribute.Property.PropertyType.Name, mapKey, mappedIdCandidate.ToString());
-                                        value = mappedId > 0 ? mappedId : null;
+                                        value = mappedId > 0 ? mappedId : nullableId ? null : 0;
                                     }
                                 }
                             }
@@ -3247,12 +3318,7 @@ namespace SIL.Transcriber.Services
             {
                 User? myu = null;
                 if (!string.IsNullOrEmpty(u.Email))
-                {
                     myu = dbContext.Users.FirstOrDefault(m => m.Email == u.Email && !m.Archived);
-                    if (myu == null)
-                        //invite these users to the org
-                        UsersToInvite.Add(u.Email);
-                }
                 map.TryAdd(u.OfflineId ?? "error", myu?.Id ?? currentuser);
             }
             return map;
@@ -3780,6 +3846,114 @@ namespace SIL.Transcriber.Services
             }
             return null;
         }
+        //media copies run a few at a time; only the S3 work is parallel (dbContext and ZipArchive are not thread safe)
+        private const int MediaCopyParallel = 6;
+        private const long MediaCopyBatchBytes = 100_000_000;
+        //media copy throughput (read from the zip + upload), measured per batch; start with a cautious guess
+        private const double AssumedMediaBytesPerSecond = 10_000_000;
+        private double mediaBytesPerSecond = AssumedMediaBytesPerSecond;
+        private int mediaCopiedThisRequest = 0;
+        //api gateway (and the lambda) stop at 29s; a batch must be done (and saved) well before that
+        private static readonly TimeSpan MediaHardDeadlineAfterBail = TimeSpan.FromSeconds(8);
+        private long EstimateMediaBytes(Mediafile m, ZipArchive? archive)
+        {
+            if (archive != null)
+            {
+                string originalS3File = m.S3File ?? "";
+                if (originalS3File.Contains("://") || originalS3File.Contains('?'))
+                    originalS3File = FileName.S3ObjectName(originalS3File);
+                ZipArchiveEntry? entry = FindMediaEntry(archive, originalS3File, string.IsNullOrEmpty(m.OriginalFile) ? m.AudioUrl : m.OriginalFile);
+                if (entry != null)
+                    return entry.Length;
+            }
+            return Math.Max(m.Filesize, 0);
+        }
+        private sealed class PendingMediaCopy(Mediafile m, string id)
+        {
+            public Mediafile M { get; } = m;
+            public string Id { get; } = id;
+            public string OriginalS3File { get; set; } = "";
+            public bool HasSourceS3File { get; set; }
+            public bool CentralCopy { get; set; }
+            public bool CopyIt { get; set; }
+            public bool Overwrite { get; set; }
+            public string TargetDir { get; set; } = "";
+            public string SourceDir { get; set; } = "";
+            public MemoryStream? Data { get; set; }
+        }
+        //index the zip's entries by name once instead of scanning all entries for every media file
+        private ZipArchive? mediaEntryArchive;
+        private Dictionary<string, ZipArchiveEntry> mediaEntryIndex = [];
+        private ZipArchiveEntry? FindMediaEntry(ZipArchive archive, string originalS3File, string? originalFile)
+        {
+            if (!ReferenceEquals(mediaEntryArchive, archive))
+            {
+                mediaEntryIndex = [];
+                foreach (ZipArchiveEntry e in archive.Entries)
+                    mediaEntryIndex.TryAdd(e.Name, e);
+                mediaEntryArchive = archive;
+            }
+            return mediaEntryIndex.GetValueOrDefault(originalS3File)
+                ?? (originalFile != null ? mediaEntryIndex.GetValueOrDefault(originalFile) : null);
+        }
+        //Destination keys handed out in this request, per directory. GetFilename only checks S3, and a batch's copies
+        //run in parallel, so two recordings with the same original filename could both see the same absent key and
+        //overwrite each other's audio. Reserving here makes every non-overwrite destination in the request distinct;
+        //keys from earlier requests are already in S3, where GetFilename finds them.
+        private readonly Dictionary<string, HashSet<string>> reservedS3Keys = [];
+        private async Task<string> ReserveS3FilenameAsync(string dir, string originalFile, bool overwrite, string suffix)
+        {
+            string name = await _S3Service.GetFilename(dir, originalFile, overwrite, suffix);
+            if (overwrite)
+                return name; //shared folders (S3Folder / source media) are meant to reuse the key
+            lock (reservedS3Keys)
+            {
+                if (!reservedS3Keys.TryGetValue(dir, out HashSet<string>? names))
+                    reservedS3Keys[dir] = names = new(StringComparer.Ordinal);
+                while (!names.Add(name))
+                    name = $"{Path.GetFileNameWithoutExtension(name)}__{Guid.NewGuid()}{Path.GetExtension(name)}";
+                return name;
+            }
+        }
+        private async Task CopyMediaToS3Async(PendingMediaCopy p, string suffix, bool fromArchive)
+        {
+            Mediafile m = p.M;
+            try
+            {
+                if (fromArchive)
+                {
+                    if (p.CentralCopy && p.HasSourceS3File)
+                        p.CopyIt = !await _S3Service.FileExistsAsync(m.S3File ?? "junk", p.TargetDir);
+                    if (p.CopyIt)
+                    {
+                        m.S3File = await ReserveS3FilenameAsync(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
+                        if (p.Data != null)
+                        {
+                            p.Data.Position = 0;
+                            _ = await _S3Service.UploadFileAsync(p.Data, true, m.S3File ?? "", p.TargetDir);
+                            m.AudioUrl = _S3Service.SignedUrlForGet(m.S3File ?? "", p.TargetDir, m.ContentType ?? "").Message;
+                        }
+                    }
+                }
+                else if (p.CopyIt)
+                {
+                    m.S3File = await ReserveS3FilenameAsync(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
+                    S3Response response = await _S3Service.CopyFile(p.OriginalS3File, m.S3File, p.SourceDir, p.TargetDir);
+                    if (response.Status == HttpStatusCode.OK)
+                        m.AudioUrl = _S3Service.SignedUrlForGet(m.S3File ?? "", p.TargetDir, m.ContentType ?? "").Message;
+                }
+            }
+            catch (Exception ex)
+            {
+                // one bad S3 object must not abort the whole copy; row is still saved so resume can skip it
+                Logger.LogError(ex, "Copy mediafile {id} {file}", p.Id, p.OriginalS3File);
+            }
+            finally
+            {
+                p.Data?.Dispose();
+                p.Data = null;
+            }
+        }
         private async Task<IdMap> CopyMediafilesAsync(List<Mediafile> lst, Plan plan,
             string mapKey, DateTime? dtBail, ZipArchive? archive)
         {
@@ -3787,17 +3961,42 @@ namespace SIL.Transcriber.Services
             //the planid in the lst is still the old one
             IdMap oldmap = GetMediafileMap(mapKey);
             string suffix = "_" + plan.Slug;
-            //an S3 copy of a large file can take many seconds, so don't start one we probably can't finish before dtBail
-            for (int ix = 0; ix < lst.Count && (dtBail == null || DateTime.Now + SlowestMediaCopy < dtBail); ix++)
+            Dictionary<int, string> dirByPlan = [];
+            Dictionary<int, string> sourceDirByPlan = [];
+            int ix = 0;
+            DateTime? hardDeadline = dtBail?.Add(MediaHardDeadlineAfterBail);
+            //and never past the lambda's own end (less time to save and respond)
+            DateTime lambdaEnd = BailTime(60, 5);
+            if (hardDeadline > lambdaEnd)
+                hardDeadline = lambdaEnd;
+            bool outOfTime = false;
+            //start batches until dtBail; size each one so it should finish (at the measured rate) before hardDeadline
+            while (ix < lst.Count && !outOfTime && (dtBail == null || DateTime.Now < dtBail))
             {
-                Mediafile m = lst[ix];
-                Passage? notePassage = m.PassageId == null ? null : dbContext.PassagesData.Include(p => p.Passagetype).FirstOrDefault(p => p.Id == m.PassageId && !p.Archived);
-                if (notePassage?.Passagetype?.IsNote() ?? false)
-                    Logger.LogInformation("CopyMediafilesAsync note mediafile {MediafileId}: passage {PassageId}, audio {AudioUrl}, original {OriginalFile}, offline {OfflineId}", m.Id, notePassage.Id, m.AudioUrl, m.OriginalFile, m.OfflineId);
-                string id = m.OfflineId ?? "error";
-                if (!oldmap.ContainsKey(id))
+                DateTime batchStart = DateTime.Now;
+                List<PendingMediaCopy> batch = [];
+                long batchBytes = 0;
+                //1. sequential: everything that uses dbContext or reads the zip
+                while (ix < lst.Count && batch.Count < MediaCopyParallel && batchBytes < MediaCopyBatchBytes)
                 {
-                    DateTime itemStart = DateTime.Now;
+                    string id = lst[ix].OfflineId ?? "error";
+                    if (oldmap.ContainsKey(id) || batch.Any(b => b.Id == id))
+                    {
+                        ix++;
+                        continue;
+                    }
+                    //always copy at least one file per request so the import moves forward, otherwise stay inside the time budget
+                    if (hardDeadline != null && (batch.Count > 0 || mediaCopiedThisRequest > 0))
+                    {
+                        double seconds = (batchBytes + EstimateMediaBytes(lst[ix], archive)) / mediaBytesPerSecond;
+                        if (DateTime.Now.AddSeconds(seconds) > hardDeadline)
+                        {
+                            outOfTime = true;
+                            break;
+                        }
+                    }
+                    Mediafile m = lst[ix++];
+                    PendingMediaCopy p = new(m, id);
                     if (m.SourceMedia == null && m.SourceMediaId != null)
                     {
                         m.OfflineSourceMediaId = m.SourceMediaId.ToString();
@@ -3807,55 +4006,85 @@ namespace SIL.Transcriber.Services
                     //don't mess with it if the contenttype is a text type.
                     m.OriginalFile = string.IsNullOrEmpty(m.OriginalFile) ? m.AudioUrl : m.OriginalFile;
 
-                    string? originalS3File = m.S3File ?? "";
-                    bool hasSourceS3File = !string.IsNullOrEmpty(originalS3File);
+                    string originalS3File = m.S3File ?? "";
+                    p.HasSourceS3File = !string.IsNullOrEmpty(originalS3File);
                     if (originalS3File.Contains("://") || originalS3File.Contains('?'))
                         originalS3File = FileName.S3ObjectName(originalS3File);
+                    p.OriginalS3File = originalS3File;
                     int oldPlan = m.PlanId;
                     m.PlanId = plan.Id;
                     //if it's not biblebrain or aquifer - make a copy
-                    string audiourl = m.AudioUrl??"";
-                    bool centralCopy = audiourl.Contains("biblebrain") || audiourl.Contains("aquifer");
-                    bool copyIt = !centralCopy && !(m?.ContentType?.StartsWith("text") ?? false);
-                    if (m is null) //not sure why the compiler suddenly thinks this could be null
-                        return oldmap;
-                    //if we have a file we might not have the biblebrain or aquifer file
+                    string audiourl = m.AudioUrl ?? "";
+                    p.CentralCopy = audiourl.Contains("biblebrain") || audiourl.Contains("aquifer");
+                    p.CopyIt = !p.CentralCopy && !(m.ContentType?.StartsWith("text") ?? false);
+                    p.Overwrite = (m.S3Folder ?? "") != "" || m.SourceMedia != null;
+                    p.TargetDir = CachedDirectoryName(m, dirByPlan);
                     try
                     {
                         if (archive != null)
                         {
-                            if (centralCopy && hasSourceS3File)
-                                copyIt = !await _S3Service.FileExistsAsync(m.S3File ?? "junk", mediaService.DirectoryName(m));
-                            if (copyIt)
+                            //if we have a file we might not have the biblebrain or aquifer file
+                            if (p.CopyIt || (p.CentralCopy && p.HasSourceS3File))
                             {
-                                m.S3File = await mediaService.GetNewFileNameAsync(m, suffix);
-                                await CopyMediaFile(originalS3File, m, archive);
+                                ZipArchiveEntry? entry = FindMediaEntry(archive, originalS3File, m.OriginalFile);
+                                if (entry != null)
+                                {
+                                    MemoryStream ms = new(entry.Length is > 0 and < int.MaxValue ? (int)entry.Length : 0);
+                                    using (Stream s = entry.Open())
+                                        s.CopyTo(ms);
+                                    p.Data = ms;
+                                    batchBytes += ms.Length;
+                                }
                             }
                         }
-                        else if (copyIt)
+                        else if (p.CopyIt)
                         {
-                            m.S3File = await mediaService.GetNewFileNameAsync(m, suffix);
-                            await CopyMediafile(originalS3File, oldPlan, m);
+                            if (!sourceDirByPlan.TryGetValue(oldPlan, out string? sourceDir))
+                            {
+                                sourceDir = mediaService.DirectoryName(oldPlan);
+                                sourceDirByPlan[oldPlan] = sourceDir;
+                            }
+                            p.SourceDir = sourceDir;
                         }
                     }
                     catch (Exception ex)
                     {
-                        // one bad S3 object must not abort the whole copy; row is still saved so resume can skip it
-                        Logger.LogError(ex, "Copy mediafile {id} {file}", id, originalS3File);
+                        Logger.LogError(ex, "Read mediafile {id} {file}", id, originalS3File);
                     }
-                    m.ReadyToShare = false;
-                    m.PublishTo = "{}";
-                    m.PublishedAs = null;
-                    m.DateUpdated = DateTime.UtcNow;
-                    EntityEntry<Mediafile>? t =  dbContext.Mediafiles.Add(m);
-                    //save as we go in case we have to resume
-                    dbContext.SaveChanges();
-                    SaveId(Tables.Mediafiles, id, t.Entity.Id, mapKey); //SaveId saves
-                    _ = oldmap.TryAdd(id, t.Entity.Id);
-                    TimeSpan elapsed = DateTime.Now - itemStart;
-                    if (elapsed > SlowestMediaCopy)
-                        SlowestMediaCopy = elapsed;
+                    batch.Add(p);
                 }
+                if (batch.Count == 0)
+                    continue;
+                //2. parallel: S3 checks, uploads and copies
+                await Task.WhenAll(batch.Select(p => CopyMediaToS3Async(p, suffix, archive != null)));
+                //3. save the batch - rows and id map in one transaction, so a request killed at the time limit
+                //can't leave rows the map doesn't know about (a resume would copy them again)
+                //(the in-memory test database has no transactions)
+                using (Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? tx =
+                    dbContext.Database.IsRelational() ? dbContext.Database.BeginTransaction() : null)
+                {
+                    foreach (PendingMediaCopy p in batch)
+                    {
+                        p.M.ReadyToShare = false;
+                        p.M.PublishTo = "{}";
+                        p.M.PublishedAs = null;
+                        p.M.DateUpdated = DateTime.UtcNow;
+                        _ = dbContext.Mediafiles.Add(p.M);
+                    }
+                    dbContext.SaveChanges();
+                    foreach (PendingMediaCopy p in batch)
+                        SaveId(Tables.Mediafiles, p.Id, p.M.Id, mapKey, false);
+                    dbContext.SaveChanges();
+                    tx?.Commit();
+                }
+                foreach (PendingMediaCopy p in batch)
+                    _ = oldmap.TryAdd(p.Id, p.M.Id);
+                mediaCopiedThisRequest += batch.Count;
+                TimeSpan elapsed = DateTime.Now - batchStart;
+                if (batchBytes > 0 && elapsed.TotalSeconds > 0.5)
+                    mediaBytesPerSecond = Math.Max(1_000_000, batchBytes / elapsed.TotalSeconds);
+                if (elapsed > SlowestMediaCopy)
+                    SlowestMediaCopy = elapsed;
             }
             return oldmap;
         }
@@ -3871,6 +4100,77 @@ namespace SIL.Transcriber.Services
                         Comments = p.Comments,
                     });
             }
+        }
+        //Copy the file's groups into the org: the all users group maps to the org's all users group (and gets all
+        //the imported users), any other group maps to the org's group of the same name, created if it isn't there.
+        private void CopyGroups(IList<ResourceObject> lst, int orgid, string mapKey)
+        {
+            List<Group> orgGroups = [.. dbContext.Groups.Where(g => g.OwnerId == orgid && !g.Archived)];
+            Group? allUsers = orgGroups.FirstOrDefault(g => g.AllUsers) ?? orgGroups.FirstOrDefault();
+            foreach (ResourceObject ro in lst)
+            {
+                Group source = ResourceObjectToResource(ro, new Group(), mapKey);
+                string oldId = ro.Id ?? "";
+                if (oldId == "" || source.Archived)
+                    continue;
+                Group? target = source.AllUsers
+                    ? allUsers
+                    : orgGroups.FirstOrDefault(g => !g.AllUsers && g.Name == source.Name);
+                if (target == null && !source.AllUsers)
+                {
+                    target = new Group()
+                    {
+                        Name = source.Name,
+                        Abbreviation = source.Abbreviation,
+                        AllUsers = false,
+                        OwnerId = orgid,
+                        Permissions = source.Permissions,
+                        DateCreated = DateTime.UtcNow,
+                        DateUpdated = DateTime.UtcNow,
+                    };
+                    _ = dbContext.Groups.Add(target);
+                    dbContext.SaveChanges();
+                    orgGroups.Add(target);
+                }
+                if (target != null)
+                    SaveId(Tables.Groups, oldId, target.Id, mapKey, false);
+            }
+            dbContext.SaveChanges();
+            if (allUsers != null)
+                AddUsersToGroup(allUsers.Id, mapKey);
+        }
+        //members of the copied groups other than all users (all users already has everyone).
+        //Users come from the user map (users matched by email; users not in this database map to whoever is importing).
+        private void CopyGroupMemberships(IList<ResourceObject> lst, string mapKey)
+        {
+            IdMap groupMap = GetMap(Tables.Groups, mapKey);
+            HashSet<int> otherGroups = [.. dbContext.Groups
+                .Where(g => groupMap.Values.Contains(g.Id) && !g.AllUsers)
+                .Select(g => g.Id)];
+            if (otherGroups.Count == 0)
+                return;
+            int member = dbContext.Roles.Where(r => r.Rolename == RoleName.Member).FirstOrDefault()?.Id ?? 5;
+            foreach (ResourceObject ro in lst)
+            {
+                Groupmembership gm = ResourceObjectToResource(ro, new Groupmembership(), "");
+                if (gm.Archived)
+                    continue;
+                int? groupId = GetCopiedId(Tables.Groups, mapKey, gm.GroupId.ToString());
+                int? userId = GetCopiedId(Tables.Users, mapKey, gm.UserId.ToString());
+                if (groupId == null || userId == null || !otherGroups.Contains(groupId.Value))
+                    continue;
+                if (dbContext.Groupmemberships.Any(m => m.UserId == userId && m.GroupId == groupId && !m.Archived))
+                    continue;
+                _ = dbContext.Groupmemberships.Add(new Groupmembership()
+                {
+                    UserId = userId.Value,
+                    GroupId = groupId.Value,
+                    RoleId = gm.RoleId > 0 ? gm.RoleId : member,
+                    Font = gm.Font,
+                    FontSize = gm.FontSize,
+                });
+            }
+            dbContext.SaveChanges();
         }
         private IdMap CopyDiscussions(List<Discussion> lst, DateTime? dtBail)
         {
@@ -4035,12 +4335,12 @@ namespace SIL.Transcriber.Services
 
         //soft deadline: the requested seconds, but never later than the lambda's real remaining time minus a reserve
         //(time spent before we got here - auth, cold start, loading the project - is already gone)
-        private DateTime BailTime(int seconds)
+        private DateTime BailTime(int seconds, int reserveSeconds = LambdaReserveSeconds)
         {
             DateTime dt = DateTime.Now.AddSeconds(seconds);
             if (HttpContext?.Items.TryGetValue("LambdaContext", out object? ctx) == true && ctx is ILambdaContext lambdaContext)
             {
-                DateTime hard = DateTime.Now.Add(lambdaContext.RemainingTime).AddSeconds(-LambdaReserveSeconds);
+                DateTime hard = DateTime.Now.Add(lambdaContext.RemainingTime).AddSeconds(-reserveSeconds);
                 if (hard < dt)
                     dt = hard;
             }
@@ -4618,7 +4918,11 @@ namespace SIL.Transcriber.Services
         private int? OriginalSourceMediaId(string? sourceId) =>
             int.TryParse(sourceId, out int id) && dbContext.Mediafiles.Any(m => m.Id == id && !m.Archived) ? id : null;
         //sameDatabase: the source ids belong to this database (project copy), not an archive that may come from another server
-        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false)
+        //id-map marker (not a table): this import's render sources are set
+        private const string RenderSourcesFixed = "rendersourcesfixed";
+        //archiveRenderSources: for a file import, reads the recordings' original render sources (see FixRenderSources).
+        //Only called when that step runs - it inflates and parses the whole media entry.
+        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false, Func<IReadOnlyDictionary<string, string>>? archiveRenderSources = null)
         {
             //These tables are processed before mediafiles so update their titles now
             //fix the title media for artifact categories
@@ -4664,13 +4968,79 @@ namespace SIL.Transcriber.Services
             mediafiles.ForEach(m => m.SourceMediaId = sameDatabase
                 //source media outside the copied plan isn't copied - keep pointing at the original only if it's still live
                 ? GetCopiedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId) ?? OriginalSourceMediaId(m.OfflineSourceMediaId)
-                //archive import: unchanged (GetMappedId falls back to the archive's numeric id)
-                : GetMappedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId));
+                //from a file (possibly another db) an id that wasn't copied is meaningless, so leave it null
+                : GetCopiedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId));
 
             dbContext.Mediafiles.UpdateRange(mediafiles);
+            if (DateTime.Now > dtBail)
+                return false;
+
+            //once per import: a retried finalization finds the marker and doesn't reread the archive's media entry.
+            //The marker is saved with the render sources, so it's only there if they were.
+            if (GetSingleId(RenderSourcesFixed, mapKey) == 0)
+            {
+                FixRenderSources(mapKey, sameDatabase ? SourceRenderSources(mapKey) : archiveRenderSources?.Invoke() ?? new Dictionary<string, string>(), sameDatabase);
+                SaveId(RenderSourcesFixed, "done", 1, mapKey, false);
+            }
 
             dbContext.SaveChanges();
             return DateTime.Now <= dtBail && UpdateOfflineIds(dtBail, GetSingleId(Tables.Plans, mapKey));
+        }
+
+        //Render sources are set here, once every recording has a mapping: the export adds referenced media in id order,
+        //so a render source can be later in the same chunk, and the chunk is read before any of it is saved.
+        //renderSources: original recording id -> its original render source id.
+        //They resolve only through the import map - never to a destination row that merely shares the old id.
+        //In the same database, a render source that wasn't copied keeps pointing at the original if it's still live.
+        private void FixRenderSources(string mapKey, IReadOnlyDictionary<string, string> renderSources, bool sameDatabase)
+        {
+            Dictionary<int, string> renderByNewId = [];
+            foreach ((string oldId, string oldRenderId) in renderSources)
+                if (GetCopiedId(Tables.Mediafiles, mapKey, oldId) is int newId)
+                    renderByNewId[newId] = oldRenderId;
+            if (renderByNewId.Count == 0)
+                return;
+            List<int> newIds = [.. renderByNewId.Keys];
+            foreach (Mediafile m in dbContext.Mediafiles.Where(m => newIds.Contains(m.Id)))
+            {
+                string oldRenderId = renderByNewId[m.Id];
+                int? renderId = GetCopiedId(Tables.Mediafiles, mapKey, oldRenderId)
+                    ?? (sameDatabase ? OriginalSourceMediaId(oldRenderId) : null);
+                if (m.RenderSourceMediaId != renderId)
+                {
+                    m.RenderSourceMediaId = renderId;
+                    m.RenderSourceMedia = null;
+                }
+            }
+        }
+        //project copy: the copied recordings' original render sources, from the source rows
+        private Dictionary<string, string> SourceRenderSources(string mapKey)
+        {
+            List<int> oldIds = [.. GetCachedMap(Tables.Mediafiles, mapKey).Keys
+                .Select(k => int.TryParse(k, out int id) ? id : 0).Where(id => id > 0)];
+            return oldIds.Count == 0 ? [] : dbContext.Mediafiles
+                .Where(m => oldIds.Contains(m.Id) && m.RenderSourceMediaId != null)
+                .Select(m => new { m.Id, m.RenderSourceMediaId })
+                .ToList()
+                .ToDictionary(m => m.Id.ToString(), m => m.RenderSourceMediaId!.Value.ToString());
+        }
+        //file import: the recordings' original render sources, read back from the archive's mediafiles entry
+        private Dictionary<string, string> ArchiveRenderSources(ZipArchive archive)
+        {
+            ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(e => e.FullName.StartsWith("data")
+                && e.Name.Length > 2 && Path.GetFileNameWithoutExtension(e.Name[2..]) == Tables.Mediafiles);
+            if (entry == null)
+                return [];
+            using StreamReader reader = new(entry.Open());
+            IList<ResourceObject>? lst = JsonSerializer.Deserialize<Document>(reader.ReadToEnd(), options.SerializerReadOptions)?.Data.ManyValue;
+            Dictionary<string, string> renderSources = [];
+            foreach (ResourceObject ro in lst ?? [])
+            {
+                string renderId = GetRelationshipOrAttributeId<Mediafile>(ro, "render-source-media", "render-source-media-id", "renderSourceMediaId");
+                if (!string.IsNullOrEmpty(ro.Id) && !string.IsNullOrEmpty(renderId) && renderId != "0")
+                    renderSources[ro.Id] = renderId;
+            }
+            return renderSources;
         }
 
         public async Task<Fileresponse> ProcessImportCopyFileAsync(
@@ -4683,7 +5053,9 @@ namespace SIL.Transcriber.Services
             //can't wait for a new project id since we have to process 20 entries before then
             //use
             //give myself 15 seconds to get as much as I can...
-            DateTime dtBail = DateTime.Now.AddSeconds(15);
+            //15s, or less if a cold start already used some of the lambda's 29s: a step started just before
+            //the cutoff can take several seconds (media batches may run 8s past it), so keep 14s in reserve
+            DateTime dtBail = BailTime(15, 14);
             User currentuser = CurrentUser() ?? new User();
             string name = "";
             try
@@ -4738,6 +5110,7 @@ namespace SIL.Transcriber.Services
                     .Skip(start))
                 {
                     entryNum++;
+                    int thisEntry = entryNum;
                     name = Path.GetFileNameWithoutExtension(entry.Name[2..]);
                     //Logger.LogCritical("{n} {cl} {l}", entry.FullName, entry.CompressedLength, entry.Length);
                     string? json = new StreamReader(entry.Open()).ReadToEnd();
@@ -4784,12 +5157,8 @@ namespace SIL.Transcriber.Services
                             else
                                 SaveId(name, org.OfflineId, existingOrgId, mapKey);
 
-                            //add all users to the org
+                            //add all users to the org (users already in this database - the file's other users are not invited)
                             AddUsersToOrg(orgid, mapKey);
-                            foreach (string email in UsersToInvite)
-                            {
-                                InviteUserToOrg(orgid, email);
-                            }
                             dbContext.SaveChanges();
 
                             break;
@@ -4847,14 +5216,7 @@ namespace SIL.Transcriber.Services
                         case Tables.Groups:
                             if (orgid == 0)
                                 throw new Exception("No Org in Groups");
-                            //get it from the org
-                            int grpId = dbContext.Groups.FirstOrDefault(g => g.OwnerId == orgid && !g.Archived)?.Id ?? 0;
-                            if (grpId > 0)
-                            {
-                                Group grp = ResourceObjectToResource(lst[0], new Group(), mapKey);
-                                SaveId(name, grp.OfflineId, grpId, mapKey);
-                            }
-                            AddUsersToGroup(grpId, mapKey);
+                            CopyGroups(lst, orgid, mapKey);
                             break;
                         case Tables.OrganizationMemberships:
                             //ignore - we already added all our users to the org
@@ -4869,8 +5231,9 @@ namespace SIL.Transcriber.Services
                             break;
 
                         case Tables.GroupMemberships:
-                            //ignore - we already added all our users to the group
-                            continue;
+                            //all our users are already in the all users group - copy the members of the other groups
+                            CopyGroupMemberships(lst, mapKey);
+                            break;
 
                         case Tables.Projects:
                             Project p = ResourceObjectToResource(lst.First(), new Project(), mapKey);
@@ -5009,9 +5372,14 @@ namespace SIL.Transcriber.Services
                             while (mfMap.Count < totalCount && DateTime.Now < dtBail)
                             {
                                 int skip = mfMap.Count;
+                                //render sources are set in FixEarlyIds once every recording is mapped - here the old id
+                                //could only fall back to an unrelated destination row (or nothing) with the same id
                                 List<Mediafile> chunk = [.. lst.Skip(skip).Take(MediafileChunkSize)
                                     .Select(ro => ResourceObjectToResource(ro, new Mediafile(), mapKey))];
+                                chunk.ForEach(m => { m.RenderSourceMediaId = null; m.RenderSourceMedia = null; });
                                 mfMap = await CopyMediafilesAsync(chunk, plan, mapKey, dtBail, archive);
+                                if (mfMap.Count == skip)
+                                    break; //out of time for the next file - continue in the next request
                             }
                             MediafileMap = mfMap;
                             if (mfMap.Count < totalCount)
@@ -5023,11 +5391,18 @@ namespace SIL.Transcriber.Services
 
                         case Tables.Discussions:
                             IdMap dmap = GetMap(name, mapKey);
+                            //an unmapped id falls back to the source database's id - never let that reach a group fk
+                            HashSet<int> copiedGroups = [.. GetMap(Tables.Groups, mapKey).Values];
                             while (dmap.Count < lst.Count && DateTime.Now < dtBail)
                             {
                                 IEnumerable<ResourceObject> tmpchunk = lst.Skip(dmap.Count).Take(DataChunkSize);
                                 List<Discussion> dlst = [.. tmpchunk
                                     .Select(ro => ResourceObjectToResource(ro, new Discussion(), mapKey))];
+                                foreach (Discussion d in dlst.Where(d => d.GroupId != null && !copiedGroups.Contains(d.GroupId.Value)))
+                                {
+                                    d.GroupId = null;
+                                    d.Group = null;
+                                }
                                 IdMap newIds = CopyDiscussions(dlst,  dtBail);
                                 SaveMap(newIds, name, mapKey);
                                 dmap = MergeIdMaps(dmap, newIds);
@@ -5226,7 +5601,9 @@ namespace SIL.Transcriber.Services
                             }
                             break;
                     }
-                    if (DateTime.Now >= dtBail)
+                    //an entry that isn't finished (entryNum was stepped back) must be finished before any later entry -
+                    //later tables (discussions, comments...) point at its rows
+                    if (entryNum < thisEntry || DateTime.Now >= dtBail)
                     {
                         //Logger.LogCritical("Bailing on import of {n} at entry {e} because time is up. {d}", sourceproject?.Name, entry.FullName, DateTime.Now);
                         complete = false;
@@ -5238,8 +5615,8 @@ namespace SIL.Transcriber.Services
                 string projName = "";
                 if (complete)
                 {
-                    complete = FixEarlyIds(mapKey, dtBail);
-                    orgName = dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
+                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false, () => ArchiveRenderSources(archive));
+                    orgName =dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
                     if (project is null)
                     {
                         int id = GetSingleId(Tables.Projects, mapKey);
@@ -5262,17 +5639,39 @@ namespace SIL.Transcriber.Services
             }
             catch (Exception ex)
             {
-                return ErrorResponse(
-                    name + " " + ex.Message
-                        + (
-                            ex.InnerException != null && ex.InnerException.Message != ""
-                                ? "=>" + ex.InnerException.Message
-                                : ""
-                        ),
-                    sFile
-                );
+                Logger.LogError(ex, "ImportCopyFile {File} failed in {Name}", sFile, name);
+                //a dropped/timed out db connection is worth retrying: 503 tells the client to try the same start again
+                //(the batch being saved was rolled back) instead of giving up and cleaning up the import
+                return ErrorResponse(name + " " + ExceptionChain(ex), sFile,
+                    IsTransient(ex) ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.UnprocessableEntity);
 #pragma warning restore CS8604 // Possible null reference argument.
             }
+        }
+        private static bool IsTransient(Exception ex)
+        {
+            for (Exception? e = ex; e != null; e = e.InnerException)
+            {
+                if (e is Npgsql.NpgsqlException { IsTransient: true } or TimeoutException or IOException
+                    || (e is InvalidOperationException && e.Message.Contains("transient failure")))
+                    return true;
+            }
+            return false;
+        }
+        //every message down to the root cause - the useful one (ex. the postgres error) is often 2-3 levels in
+        private static string ExceptionChain(Exception ex)
+        {
+            List<string> parts = [];
+            for (Exception? e = ex; e != null; e = e.InnerException)
+            {
+                string msg = e is Npgsql.PostgresException pg
+                    ? $"{pg.SqlState} {pg.MessageText}" + (string.IsNullOrEmpty(pg.TableName) ? "" : $" (table {pg.TableName}{(string.IsNullOrEmpty(pg.ConstraintName) ? "" : ", " + pg.ConstraintName)})")
+                    : e is Npgsql.NpgsqlException npg && npg.IsTransient
+                        ? $"{e.GetType().Name} (transient): {e.Message}"
+                        : e.Message;
+                if (!string.IsNullOrEmpty(msg) && !parts.Contains(msg))
+                    parts.Add(msg);
+            }
+            return string.Join("=>", parts);
         }
         //DEPRECATED!!
         private async Task<Fileresponse> ProcessImportDeprecatedCopyFileAsync(

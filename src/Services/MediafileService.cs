@@ -77,7 +77,8 @@ namespace SIL.Transcriber.Services
 
         public Mediafile? GetFromFile(int plan, string s3File)
         {
-            IEnumerable<Mediafile> files = MyRepository.Get(); //bypass user check
+            //IQueryable (not IEnumerable) so the filter runs in sql - as IEnumerable it read the whole mediafiles table
+            IQueryable<Mediafile> files = MyRepository.Get(); //bypass user check
             Mediafile? mf = files.FirstOrDefault(p => p.S3File == s3File && p.PlanId == plan && !p.Archived);
             mf?.AudioUrl = S3service.SignedUrlForGet(mf.S3File ?? "", DirectoryName(mf), mf.ContentType ?? "").Message;
             return mf;
@@ -86,13 +87,13 @@ namespace SIL.Transcriber.Services
         //This has only been tested with resource files.  Their segments are in a different format than other mediafiles
         public Mediafile? GetFromFile(int plan, string s3File, string segments)
         {
-            IEnumerable<Mediafile> files = MyRepository.Get(); //bypass user check
             dynamic? s = JsonConvert.DeserializeObject(segments);
             if (s is null or not JArray)
                 return GetFromFile(plan, s3File);
             dynamic? start = s[0].regionInfo?[0]?.start;
             dynamic? end = s[0].regionInfo?[0]?.end;
-            IEnumerable<Mediafile> resources = files.Where(p => p.S3File == s3File && p.PlanId == plan && !p.Archived);
+            //filter in sql (see above), then compare segments in memory
+            List<Mediafile> resources = [.. MyRepository.Get().Where(p => p.S3File == s3File && p.PlanId == plan && !p.Archived)];
             foreach (Mediafile item in resources)
             {
                 if (item.Segments != null)
@@ -272,6 +273,10 @@ namespace SIL.Transcriber.Services
         {
             return await MyRepository.Publish(id, publishTo);
         }
+        public Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force)
+        {
+            return MyRepository.QueueChapterAudio(planId, book, chapter, force);
+        }
         public Mediafile? GetLatest(int passageId)
         {
             return dbContext.MediafilesData
@@ -416,13 +421,6 @@ namespace SIL.Transcriber.Services
                 mf.AudioUrl = GetAudioUrl(mf);
             return mf;
         }
-        public List<Mediafile> GetIPMedia(IQueryable<Organization> orgs)
-        {
-            IEnumerable<Intellectualproperty>? ip = [.. dbContext.IntellectualPropertys.Join(orgs, ip => ip.OrganizationId, o => o.Id, (ip, o) => ip)];
-            return [.. ip.Join(dbContext.Mediafiles, ip => ip.ReleaseMediafileId, m => m.Id, (ip, m) => m)];
-        }
-
-
         #region AI
         private async Task SaveTasks(Mediafile[] mfs, string taskName, string[] taskIds)
         {

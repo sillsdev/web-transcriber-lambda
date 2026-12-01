@@ -52,6 +52,8 @@ functions:
     handler: TranscriberApi::SIL.Transcriber.LambdaEntryPoint::FunctionHandlerAsync
     name: transcriber_api_${self:custom.myStage}${self:custom.isDebug}
     timeout: 29
+    # cpu and network scale with memory (1769MB = 1 vCPU); import/export calls need more than the 1024 default
+    memorySize: 2048
     events:
        - http:
             path: /api/{proxy+}

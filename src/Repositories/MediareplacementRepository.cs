@@ -30,6 +30,12 @@ namespace SIL.Transcriber.Repositories
     {
         readonly private PlanRepository PlanRepository = planRepository;
         readonly private ProjectRepository ProjectRepository = projectRepository;
+
+        public Mediareplacement? Get(int id)
+        {
+            return dbContext.Mediareplacements.SingleOrDefault(p => p.Id == id);
+        }
+
         private static IQueryable<Mediareplacement> PlansMediareplacements(IQueryable<Mediareplacement> entities, IQueryable<Plan> plans)
         {
             return entities.Join(plans, m => m.PlanId, p => p.Id, (m, p) => m);

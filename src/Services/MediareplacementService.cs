@@ -18,7 +18,7 @@ namespace SIL.Transcriber.Services
         IResourceChangeTracker<Mediareplacement> resourceChangeTracker,
         IResourceDefinitionAccessor resourceDefinitionAccessor,
         MediareplacementRepository repository
-        ) : BaseService<Mediareplacement>(
+        ) : BaseArchiveService<Mediareplacement>(
             repositoryAccessor,
             queryLayerComposer,
             paginationContext,
@@ -30,5 +30,15 @@ namespace SIL.Transcriber.Services
             repository
             )
     {
+        private MediareplacementRepository MyRepository { get; set; } = repository;
+
+        public async Task<Mediareplacement?> Undelete(int id)
+        {
+            Mediareplacement? p = MyRepository.Get(id);
+            if (p == null)
+                return null;
+            p.Archived = false;
+            return await base.UpdateArchivedAsync(id, p, new CancellationToken());
+        }
     }
 }

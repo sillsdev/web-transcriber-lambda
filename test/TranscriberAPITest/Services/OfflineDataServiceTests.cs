@@ -8,6 +8,7 @@ using SIL.Paratext.Models;
 using SIL.Transcriber;
 using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
+using SIL.Transcriber.Repositories;
 using SIL.Transcriber.Serializers;
 using SIL.Transcriber.Services;
 using SIL.Transcriber.Services.Contracts;
@@ -423,6 +424,287 @@ public class OfflineDataServiceTests
             Assert.Null(usesArchived.SourceMediaId);
             Assert.Null(usesArchived.ResourcePassageId);
         }
+    }
+
+    [Fact]
+    public async Task ImportCopyProjectAsync_RecordingsWithTheSameOriginalFile_GetDistinctCopies()
+    {
+        // two takes named take.wav - the second upload's key was disambiguated, so the source objects differ
+        await using ServiceProvider provider = BuildServiceProvider($"offline-copy-same-name-{Guid.NewGuid():N}");
+        CopyProjectResourceFixture fixture;
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            FakeS3Service s3Service = (FakeS3Service)setupScope.ServiceProvider.GetRequiredService<IS3Service>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            fixture = SeedCopyProjectResourceFixture(dbContext, s3Service);
+            dbContext.Mediafiles.AddRange(
+                new Mediafile { Id = 3601, PlanId = 3202, PassageId = 3204, VersionNumber = 1, ContentType = "audio/wav", OriginalFile = "take.wav", S3File = "take.wav" },
+                new Mediafile { Id = 3602, PlanId = 3202, PassageId = 3204, VersionNumber = 2, ContentType = "audio/wav", OriginalFile = "take.wav", S3File = "take__second.wav" });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            SeedS3File(s3Service, "copy-resource-organization/copy-resource-source-plan", "take.wav", "first take");
+            SeedS3File(s3Service, "copy-resource-organization/copy-resource-source-plan", "take__second.wav", "second take");
+        }
+
+        await using (AsyncServiceScope copyScope = provider.CreateAsyncScope())
+        {
+            OfflineDataService service = (OfflineDataService)copyScope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            Fileresponse response = await service.ImportCopyProjectAsync(fixture.OrganizationId, fixture.SourceProjectId, 0, "");
+            Assert.True(response.Status == HttpStatusCode.OK, response.Message);
+        }
+
+        await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
+        AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Project copiedProject = db.Projects.Single(p => p.OrganizationId == fixture.OrganizationId && p.Id != fixture.SourceProjectId);
+        Plan copiedPlan = db.Plans.Single(p => p.ProjectId == copiedProject.Id);
+        AssertDistinctCopiedTakes(db, (FakeS3Service)assertScope.ServiceProvider.GetRequiredService<IS3Service>(),
+            copiedPlan.Id, $"copy-resource-organization/{copiedPlan.Slug}");
+    }
+
+    [Fact]
+    public async Task ProcessImportCopyFileAsync_RecordingsWithTheSameOriginalFile_GetDistinctCopies()
+    {
+        await using ServiceProvider provider = BuildServiceProvider($"offline-import-same-name-{Guid.NewGuid():N}");
+        int targetOrgId;
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            targetOrgId = SeedTargetOrganization(dbContext, "Import Target Takes");
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        byte[] archiveBytes;
+        await using (AsyncServiceScope archiveScope = provider.CreateAsyncScope())
+            archiveBytes = CreateArchiveWithSameNamedTakes(archiveScope.ServiceProvider);
+
+        await using (AsyncServiceScope importScope = provider.CreateAsyncScope())
+        {
+            OfflineDataService service = (OfflineDataService)importScope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            using ZipArchive archive = OpenArchive(archiveBytes);
+            Fileresponse response = await service.ProcessImportCopyFileAsync(archive, targetOrgId, "takes.ptf", 0, "same-name-takes");
+            Assert.True(response.Status == HttpStatusCode.OK, response.Message);
+        }
+
+        await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
+        AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Organization org = db.Organizations.Single(o => o.Id == targetOrgId);
+        Plan plan = db.Plans.Single(p => p.Project.OrganizationId == targetOrgId);
+        AssertDistinctCopiedTakes(db, (FakeS3Service)assertScope.ServiceProvider.GetRequiredService<IS3Service>(),
+            plan.Id, $"{org.Slug}/{plan.Slug}");
+    }
+
+    // both copied takes exist, have their own S3 key, and each key holds a different one of the source recordings
+    private static void AssertDistinctCopiedTakes(AppDbContext db, FakeS3Service s3, int planId, string folder)
+    {
+        List<Mediafile> takes = [.. db.Mediafiles.Where(m => m.PlanId == planId && m.OriginalFile == "take.wav")];
+        Assert.Equal(2, takes.Count);
+        Assert.Equal(2, takes.Select(m => m.S3File).Distinct().Count());
+        List<string> contents = [.. takes.Select(m => System.Text.Encoding.UTF8.GetString(s3.GetFileBytes(folder, m.S3File!))).Order()];
+        Assert.Equal(["first take", "second take"], contents);
+    }
+
+    private static byte[] CreateArchiveWithSameNamedTakes(IServiceProvider serviceProvider) =>
+        CreateArchiveWithMedia(serviceProvider, (plan, passage) => [
+            new() { Id = 9701, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, VersionNumber = 1, ContentType = "audio/wav", OriginalFile = "take.wav", S3File = "take.wav" },
+            new() { Id = 9702, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, VersionNumber = 2, ContentType = "audio/wav", OriginalFile = "take.wav", S3File = "take__second.wav" },
+        ], ("take.wav", "first take"), ("take__second.wav", "second take"));
+
+    // a one-plan archive whose H_mediafiles holds the given recordings, with their audio as media/ entries
+    private static byte[] CreateArchiveWithMedia(IServiceProvider serviceProvider,
+        Func<Plan, Passage, List<Mediafile>> media, params (string name, string contents)[] files)
+    {
+        Organization sourceOrganization = new() { Id = int.Parse(SourceOrganizationId), Name = "Archive Source Organization", Slug = "archive-source-organization" };
+        Project sourceProject = new()
+        {
+            Id = int.Parse(SourceProjectId),
+            Name = "Archive Source Project",
+            Organization = sourceOrganization,
+            OrganizationId = sourceOrganization.Id,
+            ProjecttypeId = 1,
+            Projecttype = new Projecttype { Id = 1, Name = "Story" }
+        };
+        Plan sourcePlan = new()
+        {
+            Id = int.Parse(SourcePlanId),
+            Name = "Archive Source Plan",
+            Project = sourceProject,
+            ProjectId = sourceProject.Id,
+            PlantypeId = 1,
+            Plantype = new Plantype { Id = 1, Name = "Standard" }
+        };
+        Section sourceSection = new()
+        {
+            Id = int.Parse(SourceSectionId),
+            Name = "Archive Section",
+            Plan = sourcePlan,
+            PlanId = sourcePlan.Id,
+            Sequencenum = 1,
+            Level = 1,
+            Published = true,
+            State = "assigned",
+            PublishTo = "{}"
+        };
+        Passage sourcePassage = new()
+        {
+            Id = int.Parse(SourcePrimaryPassageId),
+            Title = "Imported Passage",
+            Book = "GEN",
+            Reference = "1:1",
+            State = "approved",
+            Sequencenum = 1,
+            Section = sourceSection,
+            SectionId = sourceSection.Id,
+            PassagetypeId = 1,
+            Passagetype = new Passagetype { Id = 1, Abbrev = "SCR", USFM = "GEN", Title = "Scripture" }
+        };
+        using MemoryStream stream = new();
+        using (ZipArchive archive = new(stream, ZipArchiveMode.Create, true))
+        {
+            WriteEntry(archive, "SILTranscriber", DateTime.UtcNow.ToString("o"));
+            AddJsonEntry(archive, "data/B_organizations.json", [sourceOrganization], serviceProvider);
+            AddJsonEntry(archive, "data/D_projects.json", [sourceProject], serviceProvider);
+            AddJsonEntry(archive, "data/E_plans.json", [sourcePlan], serviceProvider);
+            AddJsonEntry(archive, "data/F_sections.json", [sourceSection], serviceProvider);
+            AddJsonEntry(archive, "data/G_passages.json", [sourcePassage], serviceProvider);
+            AddJsonEntry(archive, "data/H_mediafiles.json", media(sourcePlan, sourcePassage), serviceProvider);
+            foreach ((string fileName, string contents) in files)
+                WriteEntry(archive, $"media/{fileName}", contents);
+        }
+        return stream.ToArray();
+    }
+
+    [Fact]
+    public async Task ProcessImportCopyFileAsync_RenderSourcesResolveThroughTheImportMap()
+    {
+        // 9801's render source (9802) comes later in the same chunk; 9803's (9899) isn't in the archive at all.
+        // The destination has unrelated recordings with ids 9802 and 9899 - neither may be linked.
+        await using ServiceProvider provider = BuildServiceProvider($"offline-import-render-{Guid.NewGuid():N}");
+        int targetOrgId;
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            targetOrgId = SeedTargetOrganization(dbContext, "Import Target Render");
+            dbContext.Mediafiles.AddRange(
+                new Mediafile { Id = 9802, PlanId = 1, ContentType = "audio/wav", OriginalFile = "unrelated-a.wav" },
+                new Mediafile { Id = 9899, PlanId = 1, ContentType = "audio/wav", OriginalFile = "unrelated-b.wav" });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        byte[] archiveBytes;
+        await using (AsyncServiceScope archiveScope = provider.CreateAsyncScope())
+            archiveBytes = CreateArchiveWithMedia(archiveScope.ServiceProvider, (plan, passage) => [
+                new() { Id = 9801, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, ContentType = "audio/wav", OriginalFile = "rendered.wav", S3File = "rendered.wav", RenderSourceMediaId = 9802 },
+                new() { Id = 9802, Plan = plan, PlanId = plan.Id, ContentType = "audio/wav", OriginalFile = "render-source.wav", S3File = "render-source.wav" },
+                new() { Id = 9803, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, ContentType = "audio/wav", OriginalFile = "missing-source.wav", S3File = "missing-source.wav", RenderSourceMediaId = 9899 },
+            ], ("rendered.wav", "rendered"), ("render-source.wav", "source"), ("missing-source.wav", "missing"));
+
+        await using (AsyncServiceScope importScope = provider.CreateAsyncScope())
+        {
+            OfflineDataService service = (OfflineDataService)importScope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            using ZipArchive archive = OpenArchive(archiveBytes);
+            Fileresponse response = await service.ProcessImportCopyFileAsync(archive, targetOrgId, "render.ptf", 0, "render-sources");
+            Assert.True(response.Status == HttpStatusCode.OK, response.Message);
+        }
+
+        await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
+        AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Plan imported = db.Plans.Single(p => p.Project.OrganizationId == targetOrgId);
+        Mediafile rendered = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "rendered.wav");
+        Mediafile renderSource = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "render-source.wav");
+        Mediafile missingSource = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "missing-source.wav");
+        Assert.Equal(renderSource.Id, rendered.RenderSourceMediaId);   // the imported copy of 9802
+        Assert.Null(missingSource.RenderSourceMediaId);                // not imported: no fallback to local 9899
+    }
+
+    [Fact]
+    public async Task FixEarlyIds_ReadsArchiveRenderSourcesOnlyOnceAndOnlyInTime()
+    {
+        await using ServiceProvider provider = BuildServiceProvider($"offline-finalize-render-{Guid.NewGuid():N}");
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+        int reads = 0;
+        Func<IReadOnlyDictionary<string, string>> archiveRenderSources = () => { reads++; return new Dictionary<string, string>(); };
+        bool Finalize(string mapKey, DateTime dtBail)
+        {
+            using IServiceScope scope = provider.CreateScope();
+            OfflineDataService service = (OfflineDataService)scope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            return (bool)typeof(OfflineDataService)
+                .GetMethod("FixEarlyIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(service, [mapKey, dtBail, false, archiveRenderSources])!;
+        }
+
+        // out of time before the render step: the archive isn't read
+        Assert.False(Finalize("finalize-late", DateTime.Now.AddMinutes(-1)));
+        Assert.Equal(0, reads);
+
+        // in time: read once; a retried finalization finds the marker and doesn't read it again
+        Assert.True(Finalize("finalize-retry", DateTime.Now.AddMinutes(5)));
+        Assert.Equal(1, reads);
+        Assert.True(Finalize("finalize-retry", DateTime.Now.AddMinutes(5)));
+        Assert.Equal(1, reads);
+
+        // ...and the late import still reads it when it finally gets that far
+        Assert.True(Finalize("finalize-late", DateTime.Now.AddMinutes(5)));
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
+    public async Task ImportCopyProjectAsync_RenderSourcesPointAtTheCopy()
+    {
+        await using ServiceProvider provider = BuildServiceProvider($"offline-copy-render-{Guid.NewGuid():N}");
+        CopyProjectResourceFixture fixture;
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            FakeS3Service s3Service = (FakeS3Service)setupScope.ServiceProvider.GetRequiredService<IS3Service>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            fixture = SeedCopyProjectResourceFixture(dbContext, s3Service);
+            dbContext.Projects.Add(new Project { Id = 3701, Name = "Outside Project", Slug = "outside-render", OrganizationId = 3001, OwnerId = 1, ProjecttypeId = 1 });
+            dbContext.Plans.Add(new Plan { Id = 3702, Name = "Outside Plan", Slug = "outside-render-plan", ProjectId = 3701, OwnerId = 1, PlantypeId = 1 });
+            dbContext.Mediafiles.AddRange(
+                // render source in the copied plan, after the recording that uses it
+                new Mediafile { Id = 3611, PlanId = 3202, PassageId = 3204, ContentType = "audio/wav", OriginalFile = "rendered.wav", S3File = "rendered.wav", RenderSourceMediaId = 3612 },
+                new Mediafile { Id = 3612, PlanId = 3202, ContentType = "audio/wav", OriginalFile = "render-source.wav", S3File = "render-source.wav" },
+                // render source in another project's plan - not copied, so the copy keeps the (live) original
+                new Mediafile { Id = 3613, PlanId = 3202, PassageId = 3204, ContentType = "audio/wav", OriginalFile = "uses-outside.wav", S3File = "uses-outside.wav", RenderSourceMediaId = 3614 },
+                new Mediafile { Id = 3614, PlanId = 3702, ContentType = "audio/wav", OriginalFile = "outside-render.wav", S3File = "outside-render.wav" });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+            foreach (string f in new[] { "rendered.wav", "render-source.wav", "uses-outside.wav" })
+                SeedS3File(s3Service, "copy-resource-organization/copy-resource-source-plan", f, f);
+        }
+
+        await using (AsyncServiceScope copyScope = provider.CreateAsyncScope())
+        {
+            OfflineDataService service = (OfflineDataService)copyScope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            Fileresponse response = await service.ImportCopyProjectAsync(fixture.OrganizationId, fixture.SourceProjectId, 0, "");
+            Assert.True(response.Status == HttpStatusCode.OK, response.Message);
+        }
+
+        await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
+        AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Project copiedProject = db.Projects.Single(p => p.OrganizationId == fixture.OrganizationId && p.Id != fixture.SourceProjectId && p.Id != 3701);
+        Plan copiedPlan = db.Plans.Single(p => p.ProjectId == copiedProject.Id);
+        Mediafile rendered = db.Mediafiles.Single(m => m.PlanId == copiedPlan.Id && m.OriginalFile == "rendered.wav");
+        Mediafile renderSource = db.Mediafiles.Single(m => m.PlanId == copiedPlan.Id && m.OriginalFile == "render-source.wav");
+        Mediafile usesOutside = db.Mediafiles.Single(m => m.PlanId == copiedPlan.Id && m.OriginalFile == "uses-outside.wav");
+        Assert.Equal(renderSource.Id, rendered.RenderSourceMediaId);
+        Assert.Equal(3614, usesOutside.RenderSourceMediaId);
     }
 
     [Fact]
@@ -2064,6 +2346,257 @@ public class OfflineDataServiceTests
         public string SendBBGeneralMessage(string filesetId, string? codec, string book, int chapter, int planId, string lang, string desc, int artifactTypeId, int? artifactCategoryId, string token) => string.Empty;
         public string SendExportMessage(int projectId, string folder, string ptfFile, int start) => string.Empty;
         public string SendMessage(string url, string body, string? deDup, string? groupId) => string.Empty;
+        public string ResolveQueueUrl(string url) => url;
+        public Task<string> ResolveQueueUrlAsync(string url) => Task.FromResult(url);
+        //what SendMessageAsync does: a message id, "error" (SQS rejected it), or throw (outcome unknown)
+        public Func<Task<string>> OnSend { get; set; } = () => Task.FromResult("message-id");
+        public List<(string Url, string Body, string? GroupId)> Sent { get; } = [];
+        public Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId)
+        {
+            Sent.Add((url, body, groupId));
+            return OnSend();
+        }
+    }
+
+    private const int ChapterArtifactTypeId = 3803;
+    // plan 3202 (fixture), book GEN chapter 2, with one ready-to-share passage; the current user can see the plan
+    private static async Task<ServiceProvider> ChapterAudioProvider()
+    {
+        Environment.SetEnvironmentVariable("SIL_TR_PUBLISH_QUEUE", "https://sqs.example/APMPublishQueue-test.fifo");
+        ServiceProvider provider = BuildServiceProvider($"chapter-audio-{Guid.NewGuid():N}");
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+        SeedLookupData(db);
+        SeedCurrentUser(db);
+        SeedCopyProjectResourceFixture(db, (FakeS3Service)scope.ServiceProvider.GetRequiredService<IS3Service>());
+        db.Groupmemberships.Add(new Groupmembership { UserId = 1, GroupId = 3002, RoleId = 12 });
+        db.Artifacttypes.Add(new Artifacttype { Id = ChapterArtifactTypeId, Typename = "chapter" });
+        db.Passages.Add(new Passage { Id = 3801, Title = "GEN 2", Book = "GEN", Reference = "2:1-3", StartChapter = 2, EndChapter = 2, StartVerse = 1, EndVerse = 3, State = "approved", Sequencenum = 3, SectionId = 3203 });
+        db.Mediafiles.Add(new Mediafile { Id = 3802, PlanId = 3202, PassageId = 3801, VersionNumber = 1, ReadyToShare = true, ContentType = "audio/wav", OriginalFile = "gen2.wav", S3File = "gen2.wav" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        return provider;
+    }
+
+    private static async Task<ChapterAudioResult> QueueChapter(ServiceProvider provider, Func<Task<string>> onSend)
+    {
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        ((FakeSqsService)scope.ServiceProvider.GetRequiredService<ISQSService>()).OnSend = onSend;
+        return await scope.ServiceProvider.GetRequiredService<MediafileRepository>().QueueChapterAudio(3202, "GEN", 2, false);
+    }
+
+    private static List<Mediafile> Chapters(ServiceProvider provider)
+    {
+        using IServiceScope scope = provider.CreateScope();
+        return [.. scope.ServiceProvider.GetRequiredService<AppDbContext>().Mediafiles
+            .Where(m => m.ArtifactTypeId == ChapterArtifactTypeId).OrderBy(m => m.Id)];
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_RejectedSend_LeavesNoPlayableChapter()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        ChapterAudioException ex = await Assert.ThrowsAsync<ChapterAudioException>(() => QueueChapter(provider, () => Task.FromResult("error")));
+        Assert.Equal(500, ex.StatusCode);
+        Mediafile rejected = Assert.Single(Chapters(provider));
+        Assert.True(rejected.Archived);
+        Assert.False(rejected.ReadyToShare);
+        Assert.Null(rejected.PublishedAs);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_RejectedPublicChapter_ClearsItsPublication()
+    {
+        // with a bible and nothing missing the chapter is published - a rejected job must undo that
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await using (AsyncServiceScope scope = provider.CreateAsyncScope())
+        {
+            AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Bibles.Add(new Bible { Id = 3901, BibleId = "ENGTST", BibleName = "Test Bible", Iso = "eng" });
+            db.Organizationbibles.Add(new Organizationbible { Id = 3902, BibleId = 3901, OrganizationId = 3001, Ownerorg = true });
+            db.Mediafiles.Single(m => m.Id == 3802).PublishTo = "{\"Public\":\"true\"}";
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        await Assert.ThrowsAsync<ChapterAudioException>(() => QueueChapter(provider, () => Task.FromResult("error")));
+        Mediafile rejected = Assert.Single(Chapters(provider));
+        Assert.True(rejected.Archived);
+        Assert.False(rejected.ReadyToShare);
+        Assert.Equal("{}", rejected.PublishTo);
+        Assert.Null(rejected.PublishedAs);
+
+        // the same request, sent successfully, is a public chapter - so the rejection above really undid a publication
+        ChapterAudioResult published = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        Assert.True(published.Published);
+        Assert.True(published.Mediafile.ReadyToShare);
+        Assert.Equal("{\"Public\":\"true\"}", published.Mediafile.PublishTo);
+        Assert.Equal("ENGTST/GEN_c002.mp3", published.Mediafile.PublishedAs);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_AfterARejectedSend_ReusesTheVersion()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await Assert.ThrowsAsync<ChapterAudioException>(() => QueueChapter(provider, () => Task.FromResult("error")));
+        Mediafile rejected = Assert.Single(Chapters(provider));
+        Assert.Null(rejected.S3File); // never built: its version is free
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        Assert.Equal(1, result.Mediafile.VersionNumber);
+        Assert.Single(Chapters(provider), m => !m.Archived);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_AfterAnArchivedBuild_UsesANewVersionAndKey()
+    {
+        // a build that reached the queue has (or will have) audio at its key - archiving it mustn't free that key
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        ChapterAudioResult first = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        await using (AsyncServiceScope scope = provider.CreateAsyncScope())
+        {
+            AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Mediafiles.Remove(db.Mediafiles.Single(m => m.Id == first.Mediafile.Id)); // soft delete: archives it
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+            Assert.True(db.Mediafiles.Single(m => m.Id == first.Mediafile.Id).Archived);
+        }
+
+        ChapterAudioResult second = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        Assert.Equal(2, second.Mediafile.VersionNumber);
+        Assert.NotEqual(first.Mediafile.S3File, second.Mediafile.S3File);
+        Assert.Equal("GEN_c002_chapter_v2.mp3", second.Mediafile.S3File);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_SqsServerError_KeepsTheChapter()
+    {
+        // SQS answered 500: it may have stored the job anyway, so the record (and its key) stay
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        ChapterAudioException ex = await Assert.ThrowsAsync<ChapterAudioException>(() => QueueChapter(provider,
+            () => Task.FromException<string>(new Amazon.SQS.AmazonSQSException("internal error", Amazon.Runtime.ErrorType.Receiver,
+                "InternalError", "request-id", HttpStatusCode.InternalServerError))));
+        Assert.Equal(502, ex.StatusCode);
+        Mediafile kept = Assert.Single(Chapters(provider));
+        Assert.False(kept.Archived);
+        Assert.Equal("GEN_c002_chapter_v1.mp3", kept.S3File);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_UnknownSendOutcome_KeepsTheChapter()
+    {
+        // e.g. a timeout: the job may have been queued and will build the audio, so the record stays
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        ChapterAudioException ex = await Assert.ThrowsAsync<ChapterAudioException>(
+            () => QueueChapter(provider, () => Task.FromException<string>(new TimeoutException("no response"))));
+        Assert.Equal(502, ex.StatusCode);
+        Mediafile kept = Assert.Single(Chapters(provider));
+        Assert.False(kept.Archived);
+        Assert.Contains(kept.Id.ToString(), ex.Message);
+    }
+
+    // ---- the chapter job exchanged with the worker (apmPublish -> apm-ffmpeg) ----
+    // The API sends each input's verse timings in the order of inputKeys; the worker shifts them to where each input
+    // lands in the chapter and sends them back (chapterSegments) in the same mediafile segments format Mark Verses
+    // saves: [{ name: "Verse", regionInfo: "{params, regions: [{start, end, label}]}" }, ...]. These pin both sides.
+
+    private static readonly JArray VerseRegions2_4to6 = JArray.Parse(
+        "[{\"start\":0.2,\"end\":1.5,\"label\":\"2:4\"},{\"start\":1.5,\"end\":2.75,\"label\":\"2:5\"},{\"start\":2.75,\"end\":4.1,\"label\":\"2:6\"}]");
+    private static readonly JObject MarkVersesParams = JObject.Parse("{\"silenceThreshold\":0.004,\"timeThreshold\":0.02,\"segLenThreshold\":0.5}");
+
+    // a second passage (2:4-6) after 3801, whose recording has verse timings stored as `segments`
+    private static async Task AddMarkedPassage(ServiceProvider provider, string segments)
+    {
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.Passages.Add(new Passage { Id = 3811, Title = "GEN 2b", Book = "GEN", Reference = "2:4-6", StartChapter = 2, EndChapter = 2, StartVerse = 4, EndVerse = 6, State = "approved", Sequencenum = 4, SectionId = 3203 });
+        db.Mediafiles.Add(new Mediafile { Id = 3812, PlanId = 3202, PassageId = 3811, VersionNumber = 1, ReadyToShare = true, ContentType = "audio/wav", OriginalFile = "gen2b.wav", S3File = "gen2b.wav", Segments = segments });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    // the segments format Mark Verses saves (and the worker returns): regionInfo is a JSON string
+    private static string MarkVersesSegments(JArray regions)
+    {
+        string regionInfo = new JObject { ["params"] = MarkVersesParams, ["regions"] = regions }.ToString(Newtonsoft.Json.Formatting.None);
+        return new JArray(
+            new JObject { ["name"] = "Verse", ["regionInfo"] = regionInfo },
+            new JObject { ["name"] = "Transcription", ["regionInfo"] = regionInfo }).ToString(Newtonsoft.Json.Formatting.None);
+    }
+
+    private static JObject SentChapterJob(ServiceProvider provider, out string url, out string? groupId)
+    {
+        using IServiceScope scope = provider.CreateScope();
+        (string Url, string Body, string? GroupId) sent = Assert.Single(((FakeSqsService)scope.ServiceProvider.GetRequiredService<ISQSService>()).Sent);
+        url = sent.Url;
+        groupId = sent.GroupId;
+        return JObject.Parse(sent.Body);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_SendsTheChapterJobTheWorkerExpects()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await AddMarkedPassage(provider, MarkVersesSegments(VerseRegions2_4to6));
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        JObject job = SentChapterJob(provider, out string url, out string? groupId);
+
+        Assert.Equal("https://sqs.example/APMPublishQueue-test.fifo", url);
+        Assert.Equal($"chapter{result.Mediafile.Id}", groupId);
+        Assert.Equal("chapter", (string?)job["type"]);
+        Assert.Equal(result.Mediafile.Id, (int?)job["id"]);
+        // inputs in chapter order, from the plan's folder
+        Assert.Equal(["copy-resource-organization/copy-resource-source-plan/gen2.wav", "copy-resource-organization/copy-resource-source-plan/gen2b.wav"],
+            job["inputKeys"]!.Values<string>());
+        Assert.Equal($"copy-resource-organization/copy-resource-source-plan/{result.Mediafile.S3File}", (string?)job["outputKey"]);
+        Assert.Equal(0.5, (double?)job["gapSeconds"]);
+        // the worker sends the shifted timings back here (a chapterSegments message for apmPublish)
+        Assert.Equal(url, (string?)job["resultQueueUrl"]);
+        Assert.Equal(JTokenType.Null, job["publish"]!.Type); // the plan has no bible to publish to
+
+        // one timing entry per input, in the same order
+        JObject timing = (JObject)job["timing"]!;
+        Assert.True(JToken.DeepEquals(MarkVersesParams, timing["params"]));
+        JArray passages = (JArray)timing["passages"]!;
+        Assert.Equal(job["inputKeys"]!.Count(), passages.Count);
+        // no verse timings: one region for the whole passage, labeled with its range
+        Assert.Equal(JTokenType.Null, passages[0]["regions"]!.Type);
+        Assert.Equal("2:1-3", (string?)passages[0]["label"]);
+        // marked verses: passed through as the passage stored them, for the worker to shift
+        Assert.True(JToken.DeepEquals(VerseRegions2_4to6, passages[1]["regions"]), passages[1]["regions"]?.ToString());
+        Assert.Equal(JTokenType.Null, passages[1]["label"]!.Type);
+    }
+
+    [Theory]
+    [InlineData("string")]   // regionInfo as a JSON string (Mark Verses, and what the worker returns)
+    [InlineData("object")]   // regionInfo as an object, with regions as a JSON string (older saves)
+    public async Task QueueChapterAudio_ReadsStoredVerseTimingsInEitherFormat(string format)
+    {
+        string segments = format == "string"
+            ? MarkVersesSegments(VerseRegions2_4to6)
+            : new JArray(new JObject
+            {
+                ["name"] = "Verse",
+                ["regionInfo"] = new JObject { ["params"] = MarkVersesParams, ["regions"] = VerseRegions2_4to6.ToString(Newtonsoft.Json.Formatting.None) },
+            }).ToString(Newtonsoft.Json.Formatting.None);
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await AddMarkedPassage(provider, segments);
+        await QueueChapter(provider, () => Task.FromResult("message-id"));
+
+        JArray passages = (JArray)SentChapterJob(provider, out _, out _)["timing"]!["passages"]!;
+        Assert.True(JToken.DeepEquals(VerseRegions2_4to6, passages[1]["regions"]), passages[1]["regions"]?.ToString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not json")]
+    [InlineData("[{\"name\":\"Transcription\",\"regionInfo\":\"{\\\"regions\\\":[]}\"}]")] // no Verse entry
+    [InlineData("[{\"name\":\"Verse\",\"regionInfo\":\"{\\\"regions\\\":[]}\"}]")]        // Verse entry, no regions
+    public async Task QueueChapterAudio_UnusableVerseTimings_FallBackToTheWholePassage(string segments)
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await AddMarkedPassage(provider, segments);
+        await QueueChapter(provider, () => Task.FromResult("message-id"));
+
+        JArray passages = (JArray)SentChapterJob(provider, out _, out _)["timing"]!["passages"]!;
+        Assert.Equal(JTokenType.Null, passages[1]["regions"]!.Type);
+        Assert.Equal("2:4-6", (string?)passages[1]["label"]);
     }
 
     private sealed class FakeS3Service : IS3Service
@@ -2103,7 +2636,7 @@ public class OfflineDataServiceTests
             return Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
         }
         public Task<S3Response> ListObjectsAsync(string folder = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
-        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false)
+        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false, bool rangeRead = false)
         {
             _objects.TryGetValue($"{folder}/{keyName}", out byte[]? bytes);
             return Task.FromResult(new S3Response

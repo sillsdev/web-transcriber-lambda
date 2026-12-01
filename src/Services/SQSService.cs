@@ -152,52 +152,82 @@ namespace SIL.Transcriber.Services
 
             return SendMessage(url, JsonConvert.SerializeObject(body), $"{projectId}_{start}_{DateTime.Now.Millisecond}", projectId.ToString());
         }
+        // Allow the caller to provide either a full queue URL, a queue name, or an ARN.
+        // Resolve to a full QueueUrl when needed so the AmazonSQS client always gets a valid URI.
+        public string ResolveQueueUrl(string url) => ResolveQueueUrlAsync(url).GetAwaiter().GetResult();
+        public async Task<string> ResolveQueueUrlAsync(string url)
+        {
+            string finalQueueUrl = url ?? string.Empty;
+            if (!finalQueueUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            {
+                // If an ARN was provided (arn:aws:sqs:region:acct:queue-name) or a path-like value,
+                // extract the queue name (the last segment) and resolve the URL from SQS.
+                string queueName = finalQueueUrl;
+                if (queueName.StartsWith("arn:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] parts = queueName.Split(':');
+                    if (parts.Length > 0)
+                        queueName = parts[^1];
+                }
+                if (queueName.Contains('/'))
+                {
+                    string[] segs = queueName.Split('/');
+                    queueName = segs[^1];
+                }
+
+                GetQueueUrlResponse getQueueUrlResp = await _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName });
+                finalQueueUrl = getQueueUrlResp.QueueUrl;
+            }
+            return finalQueueUrl;
+        }
+        // Returns the message id. Any failure is thrown, including a rejection by SQS (AmazonSQSException), so callers
+        // that don't check the result (exports, BibleBrain) never report a job that wasn't queued.
+        // (GetAwaiter().GetResult() throws the AWS exception itself; .Result wrapped it in an AggregateException.)
         public string SendMessage(string url, string body, string? deDup, string? groupId)
         {
             try
             {
-                // Allow the caller to provide either a full queue URL, a queue name, or an ARN.
-                // Resolve to a full QueueUrl when needed so the AmazonSQS client always gets a valid URI.
-                string finalQueueUrl = url ?? string.Empty;
-                if (!finalQueueUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    // If an ARN was provided (arn:aws:sqs:region:acct:queue-name) or a path-like value,
-                    // extract the queue name (the last segment) and resolve the URL from SQS.
-                    string queueName = finalQueueUrl;
-                    if (queueName.StartsWith("arn:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string[] parts = queueName.Split(':');
-                        if (parts.Length > 0)
-                            queueName = parts[^1];
-                    }
-                    if (queueName.Contains('/'))
-                    {
-                        string[] segs = queueName.Split('/');
-                        queueName = segs[^1];
-                    }
-
-                    GetQueueUrlResponse getQueueUrlResp = _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName }).Result;
-                    finalQueueUrl = getQueueUrlResp.QueueUrl;
-                }
-
-                SendMessageRequest sendMessageRequest = new ()
-                {
-                    QueueUrl = finalQueueUrl,
-                    MessageBody = body,
-                    MessageGroupId = groupId,
-                };
-                if (finalQueueUrl.EndsWith("fifo", StringComparison.OrdinalIgnoreCase))
-                    sendMessageRequest.MessageDeduplicationId = string.Concat(deDup ?? "", Guid.NewGuid().ToString());
-
-                //Logger.LogCritical("***** body {m} groupId {g} deDup {d}", sendMessageRequest.MessageBody, sendMessageRequest.MessageGroupId, sendMessageRequest.MessageDeduplicationId);
-                SendMessageResponse sqsSend = _client.SendMessageAsync(sendMessageRequest).Result;
-                return sqsSend.MessageId;
+                return SendCoreAsync(url, body, deDup, groupId).GetAwaiter().GetResult();
             }
             catch (AmazonSQSException ex)
             {
                 Logger.LogError("SendMessageError {e} {m}", ex.Message, ex.InnerException?.Message);
+                throw;
+            }
+        }
+        // Returns the message id, or "error" when SQS definitely rejected the message: a 4xx answer (access denied,
+        // no such queue, invalid request, throttled) means the request wasn't carried out. Anything else is thrown,
+        // since the message may or may not have been queued: a 5xx (SQS's own failure can come after it stored the
+        // message), a timeout, a dropped connection. (Chapter audio uses this to tell the two apart.)
+        public async Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId)
+        {
+            try
+            {
+                return await SendCoreAsync(url, body, deDup, groupId);
+            }
+            catch (AmazonSQSException ex) when (IsRejection(ex))
+            {
+                Logger.LogError("SendMessageError {status} {e} {m}", ex.StatusCode, ex.Message, ex.InnerException?.Message);
                 return "error";
             }
+        }
+        private static bool IsRejection(AmazonSQSException ex) => (int)ex.StatusCode is >= 400 and < 500;
+        private async Task<string> SendCoreAsync(string url, string body, string? deDup, string? groupId)
+        {
+            string finalQueueUrl = await ResolveQueueUrlAsync(url);
+
+            SendMessageRequest sendMessageRequest = new ()
+            {
+                QueueUrl = finalQueueUrl,
+                MessageBody = body,
+                MessageGroupId = groupId,
+            };
+            if (finalQueueUrl.EndsWith("fifo", StringComparison.OrdinalIgnoreCase))
+                sendMessageRequest.MessageDeduplicationId = string.Concat(deDup ?? "", Guid.NewGuid().ToString());
+
+            //Logger.LogCritical("***** body {m} groupId {g} deDup {d}", sendMessageRequest.MessageBody, sendMessageRequest.MessageGroupId, sendMessageRequest.MessageDeduplicationId);
+            SendMessageResponse sqsSend = await _client.SendMessageAsync(sendMessageRequest);
+            return sqsSend.MessageId;
         }
 
     }

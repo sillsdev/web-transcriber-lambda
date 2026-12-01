@@ -30,6 +30,11 @@
                                   int? artifactCategoryId,
                                   string token);
         public string SendExportMessage(int projectId, string folder, string ptfFile, int start);
+        //the message id; throws on any failure, a rejection by SQS included
         public string SendMessage(string url, string body, string? deDup, string? groupId);
+        //the message id, or "error" if SQS rejected it; throws when the outcome is unknown (it may have been queued)
+        public Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId);
+        public string ResolveQueueUrl(string url);
+        public Task<string> ResolveQueueUrlAsync(string url);
     }
 }
