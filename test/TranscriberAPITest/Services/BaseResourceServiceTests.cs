@@ -105,7 +105,7 @@ public class BaseResourceServiceTests
         public Task<S3Response> RenameFile(string fileName, string newFileName, string folder = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK, Message = newFileName });
         public Task<S3Response> RemoveFile(string fileName, string folder = "", string bucket = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
         public Task<S3Response> ListObjectsAsync(string folder = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
-        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false) => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
+        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false, bool rangeRead = false) => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
         public Task<bool> FileExistsAsync(string fileName, string folder = "", string bucket = "") => Task.FromResult(true);
         public S3Response SignedUrlForGet(string fileName, string folder, string contentType) => new() { Status = HttpStatusCode.OK, Message = $"GET:{folder}{fileName}" };
         public S3Response SignedUrlForPut(string fileName, string folder, string contentType, string bucket = "", string accesskey = "", string secret = "") => new() { Status = HttpStatusCode.OK, Message = $"PUT:{fileName}" };

@@ -2104,7 +2104,7 @@ public class OfflineDataServiceTests
             return Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
         }
         public Task<S3Response> ListObjectsAsync(string folder = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
-        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false)
+        public Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false, bool rangeRead = false)
         {
             _objects.TryGetValue($"{folder}/{keyName}", out byte[]? bytes);
             return Task.FromResult(new S3Response

@@ -20,8 +20,13 @@ namespace SIL.Transcriber.Services
         protected ILogger<S3Service> Logger { get; set; }
 
         // Keep a local buffer to avoid many small round trips to S3
-        // Typical sizes for byte-range requests are 8 MB or 16 MB. 
-        readonly byte[] _localBuffer = new byte[1024*16];
+        // Typical sizes for byte-range requests are 8 MB or 16 MB.
+        // (16KB meant thousands of requests to read one media entry out of a zip)
+        readonly byte[] _localBuffer = new byte[1024 * 1024 * 8];
+        // how much to fetch on the next refill: small for scattered reads (zip directory, small entries),
+        // doubling while reads stay sequential (a big entry) up to the whole buffer
+        const int MinWindow = 256 * 1024;
+        int _window = MinWindow;
         long _localStart = 0;
         long _localLength = 0;
 
@@ -129,6 +134,9 @@ namespace SIL.Transcriber.Services
 
             if (count > _localBuffer.Length)
             {
+                if (_offset >= _length)
+                    return 0;
+                count = (int)Math.Min(count, _length - _offset);
                 // A big read goes directly to S3
                 GetObjectRequest req = new()
                 {
@@ -138,42 +146,57 @@ namespace SIL.Transcriber.Services
                 };
                 //Logger.LogInformation("S3WrapperStream Big Read {o} {s}", _offset, offset);
 
-                GetObjectResponse resp = _s3.GetObjectAsync(req).Result;
-                int read = resp.ResponseStream.Read(buffer, offset, count);
-                while (read < count && resp.HttpStatusCode == HttpStatusCode.PartialContent)
+                using GetObjectResponse resp = _s3.GetObjectAsync(req).Result;
+                int read = 0;
+                while (read < count)
                 {
-                    // We didn't get enough data to fill the request, so we're at the end of the file
-                    //Logger.LogInformation("partial content {r} {c}", read, count);
-                    read += resp.ResponseStream.ReadAsync(buffer, offset + read, count - read).Result;
+                    int r = resp.ResponseStream.ReadAsync(buffer, offset + read, count - read).Result;
+                    if (r == 0)
+                        break; //end of the object
+                    read += r;
                 }
                 _offset += read;
                 return read;
             }
             else
             {
+                // never read past the end of the object
+                if (_offset >= _length)
+                    return 0;
+                count = (int)Math.Min(count, _length - _offset);
                 // Otherwise, the read is small enough to fit in our local buffer
-                if (_offset < _localStart || (_offset + count) >= _localStart + _localLength)
+                if (_offset < _localStart || (_offset + count) > _localStart + _localLength)
                 {
-                    // A request for data outside of our buffer came in, fill up to the size
-                    // of our buffer first
-                    long end = Math.Min(_length, _offset + _localBuffer.Length - 1);
+                    // A request for data outside of our buffer came in, fill the buffer.
+                    bool sequential = _localLength > 0 && _offset >= _localStart && _offset <= _localStart + _localLength;
+                    _window = sequential ? Math.Min(_window * 2, _localBuffer.Length) : MinWindow;
+                    int window = Math.Max(_window, count);
+                    // Reading backwards (zip readers walk back from the end) - put the window before the offset
+                    long start = _offset < _localStart && _localLength > 0
+                        ? Math.Max(0, _offset + count - window)
+                        : _offset;
+                    long end = Math.Min(_length - 1, start + window - 1);
                     GetObjectRequest req = new ()
                     {
                         BucketName = _bucket,
                         Key = _key,
-                        ByteRange = new ByteRange(_offset, end ),
+                        ByteRange = new ByteRange(start, end),
                     };
-                    GetObjectResponse resp = _s3.GetObjectAsync(req).Result;
-                    int read = resp.ResponseStream.ReadAsync(_localBuffer, 0, _localBuffer.Length).Result;
-                    while (read < count && resp.HttpStatusCode == HttpStatusCode.PartialContent)
+                    using GetObjectResponse resp = _s3.GetObjectAsync(req).Result;
+                    int wanted = (int)(end - start + 1);
+                    int read = 0;
+                    // a network stream can return less than asked for - keep reading until the range is in the buffer
+                    while (read < wanted)
                     {
-                        // We didn't get enough data to fill the request, so we're at the end of the file
-                        //Logger.LogInformation("partial content {r} {c}", read, count);
-                        read += resp.ResponseStream.ReadAsync(_localBuffer, read, _localBuffer.Length - read).Result;
+                        int r = resp.ResponseStream.ReadAsync(_localBuffer, read, wanted - read).Result;
+                        if (r == 0)
+                            break;
+                        read += r;
                     }
-                    //Logger.LogInformation("S3WrapperStream Fill Buffer offset {s} {e} {cl} returned {r}", req.ByteRange.Start, req.ByteRange.End, resp.ContentLength, read);
-                    _localStart = _offset;
+                    _localStart = start;
                     _localLength = read;
+                    if (_offset + count > _localStart + _localLength)
+                        count = (int)Math.Max(0, _localStart + _localLength - _offset);
                 }
                 // The data is in our buffer, pull out the correct data and return it
                 Buffer.BlockCopy(_localBuffer, (int)(_offset - _localStart), buffer, offset, count);
@@ -854,7 +877,7 @@ namespace SIL.Transcriber.Services
                 return S3Response(e.Message, HttpStatusCode.InternalServerError);
             }
         }
-        public async Task<S3Response> ReadObjectDataAsync(string fileName, string folder = "", bool forWrite = false)
+        public async Task<S3Response> ReadObjectDataAsync(string fileName, string folder = "", bool forWrite = false, bool rangeRead = false)
         {
             try
             {
@@ -864,7 +887,8 @@ namespace SIL.Transcriber.Services
 
                 Stream stream;
                 //decide if I need to wrap the stream in a S3WrapperStream
-                if (!forWrite && filedata.ContentLength > limit)
+                //rangeRead: read on demand with S3 byte ranges (ex. a zip where we only need some entries) instead of downloading it all
+                if (!forWrite && (rangeRead || filedata.ContentLength > limit))
                     stream = new S3WrapperStream(Logger, _client, USERFILES_BUCKET, key);
                 else
                 {

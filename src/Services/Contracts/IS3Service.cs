@@ -13,7 +13,7 @@ namespace SIL.Transcriber.Services.Contracts
         Task<S3Response> RenameFile(string fileName, string newFileName, string folder = "");
         Task<S3Response> RemoveFile(string fileName, string folder = "", string bucket = "");
         Task<S3Response> ListObjectsAsync(string folder = "");
-        Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false);
+        Task<S3Response> ReadObjectDataAsync(string keyName, string folder = "", bool forWrite = false, bool rangeRead = false);
         Task<bool> FileExistsAsync(string fileName, string folder = "", string bucket = "");
         S3Response SignedUrlForGet(string fileName, string folder, string contentType);
         S3Response SignedUrlForPut(string fileName, string folder, string contentType, string bucket = "", string accesskey = "", string secret = "");
