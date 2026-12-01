@@ -1892,10 +1892,12 @@ namespace SIL.Transcriber.Services
                 return true;
             int orgId = dbContext.Plans.Where(p => p.Id == planId).Select(p => p.Project.OrganizationId).FirstOrDefault();
 
-            /* fix discussion recording ids - a pending discussion has no plan of its own (its recording is what's missing) */
+            /* fix discussion recording ids - a pending discussion has no plan of its own (its recording is what's missing),
+               so it only resolves when no other plan has a live recording with that OfflineId */
             List<Discussion> discussions = [.. dbContext.Discussions.Where(
                 d => d.MediafileId == null && d.OfflineMediafileId != null && !d.Archived
                     && dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId == planId && m.OfflineId == d.OfflineMediafileId)
+                    && !dbContext.Mediafiles.Any(m => !m.Archived && m.PlanId != planId && m.OfflineId == d.OfflineMediafileId)
             )];
             Dictionary<string, int> media = PlanMediaByOfflineId(planId, discussions.Select(d => d.OfflineMediafileId));
             foreach (Discussion d in discussions)
