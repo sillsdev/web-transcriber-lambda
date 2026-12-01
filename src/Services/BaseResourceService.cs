@@ -4,6 +4,7 @@ using SIL.Transcriber.Models;
 using SIL.Transcriber.Services.Contracts;
 using System.Net;
 
+
 namespace SIL.Transcriber.Services;
 
 public class BaseResourceService(
@@ -21,25 +22,25 @@ public class BaseResourceService(
             ? S3service.SignedUrlForPut(originalFile, folder, contentType).Message
             : S3service.SignedUrlForGet(s3file, folder, contentType).Message;
         EntityEntry<Mediafile> m =
-                            DbContext.Mediafiles.Add(new Mediafile
-                            {
-                                ContentType = contentType,
-                                OriginalFile = originalFile,
-                                Topic = desc,
-                                PassageId = passageId,
-                                PlanId = planId,
-                                ArtifactTypeId = artifacttypeId,
-                                VersionNumber = 1,
-                                PublishTo = "{}",
-                                Languagebcp47 = lang,
-                                S3File = s3file,
-                                S3Folder = folder,
-                                Link = false,
-                                AudioUrl = audioUrl,
-                                ArtifactCategoryId = artifactcategoryId,
-                                SourceMediaId = sourceMediaId,
-                                Segments=segments,
-                            });
+                    DbContext.Mediafiles.Add(new Mediafile
+                    {
+                        ContentType = contentType,
+                        OriginalFile = originalFile,
+                        Topic = desc,
+                        PassageId = passageId,
+                        PlanId = planId,
+                        ArtifactTypeId = artifacttypeId,
+                        VersionNumber = 1,
+                        PublishTo = default,
+                        Languagebcp47 = lang,
+                        S3File = s3file,
+                        S3Folder = folder,
+                        Link = false,
+                        AudioUrl = audioUrl,
+                        ArtifactCategoryId = artifactcategoryId,
+                        SourceMediaId = sourceMediaId,
+                        Segments=segments,
+                    });
         DbContext.SaveChanges();
         return m.Entity;
     }

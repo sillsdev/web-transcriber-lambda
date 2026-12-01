@@ -12,13 +12,14 @@ using SIL.Transcriber.Repositories;
 using SIL.Transcriber.Serializers;
 using SIL.Transcriber.Services;
 using SIL.Transcriber.Services.Contracts;
+using SIL.Transcriber.Utility;
 using System.IO.Compression;
 using System.Net;
 using Xunit;
 
 namespace TranscriberAPI.Tests.Services;
 
-public class OfflineDataServiceTests
+public partial class OfflineDataServiceTests
 {
     private const string SourceOrganizationId = "1001";
     private const string ExtraOrganizationId = "1002";
@@ -547,7 +548,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage sourcePassage = new()
         {
@@ -1181,7 +1182,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage mainPassage = new()
         {
@@ -1413,7 +1414,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage passage = new()
         {
@@ -1556,7 +1557,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         List<Passage> sourcePassages = [];
         List<Sharedresource> sharedResources = [];
@@ -1651,7 +1652,7 @@ public class OfflineDataServiceTests
                 Level = 1,
                 Published = true,
                 State = "assigned",
-                PublishTo = "{}"
+                PublishTo = PublishDestinations.None
             });
         }
 
@@ -1709,7 +1710,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory globalCategory = new()
         {
@@ -1786,7 +1787,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory reusedSharedCategory = new()
         {
@@ -1923,7 +1924,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory supportingCategory = new()
         {
@@ -2030,7 +2031,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = SourceSectionId
         };
         dbContext.Sections.Add(section);
@@ -2106,7 +2107,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = SourceSectionId
         };
         dbContext.Sections.Add(section);
@@ -2182,7 +2183,7 @@ public class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = BatchSectionBaseId.ToString()
         };
         dbContext.Sections.Add(section);
@@ -2422,7 +2423,7 @@ public class OfflineDataServiceTests
         Mediafile rejected = Assert.Single(Chapters(provider));
         Assert.True(rejected.Archived);
         Assert.False(rejected.ReadyToShare);
-        Assert.Equal("{}", rejected.PublishTo);
+        Assert.Equal(PublishDestinations.None, rejected.PublishTo);
         Assert.Null(rejected.PublishedAs);
 
         // the same request, sent successfully, is a public chapter - so the rejection above really undid a publication
@@ -2615,7 +2616,7 @@ public class OfflineDataServiceTests
             stream.Position = 0;
             stream.CopyTo(copy);
             _objects[$"{folder}/{fileName}"] = copy.ToArray();
-            return Task.FromResult(new S3Response { Status = HttpStatusCode.OK, Message = fileName });
+            return Task.FromResult(new S3Response { Status = HttpStatusCode.OK, Message = fileName, FileURL = $"https://s3/{folder}/{fileName}" });
         }
         public Task<S3Response> CopyFile(string fileName, string newFileName, string folder = "", string newFolder = "")
         {

@@ -22,7 +22,7 @@ using IdMap = System.Collections.Generic.Dictionary<string, int>;
 
 namespace SIL.Transcriber.Services
 {
-    public class OfflineDataService(
+    public partial class OfflineDataService(
         AppDbContextResolver contextResolver,
         MediafileService MediaService,
         CurrentUserRepository currentUserRepository,
@@ -33,7 +33,9 @@ namespace SIL.Transcriber.Services
         IResourceDefinitionAccessor resourceDefinitionAccessor,
         IMetaBuilder metaBuilder,
         IJsonApiOptions options,
-        IHttpContextAccessor httpContextAccessor
+        IHttpContextAccessor httpContextAccessor,
+        SectionRepository sectionRepository,
+        BibleRepository bibleRepository
 
         ) : IOfflineDataService
     {
@@ -58,6 +60,8 @@ namespace SIL.Transcriber.Services
         private readonly IMetaBuilder _metaBuilder = metaBuilder;
         private readonly IJsonApiOptions _options = options;
         readonly private HttpContext? HttpContext = httpContextAccessor.HttpContext;
+        readonly private SectionRepository SectionRepository = sectionRepository;
+        readonly private BibleRepository BibleRepository = bibleRepository;
 
         private readonly Dictionary<string,char> TableOrder = new()
         {
@@ -253,7 +257,8 @@ namespace SIL.Transcriber.Services
             Stream?[] avatars = Task.WhenAll(withAvatar.Select(async u =>
             {
                 await gate.WaitAsync();
-                try { return await GetStreamFromUrlAsync(u.AvatarUrl!); }
+                try
+                { return await GetStreamFromUrlAsync(u.AvatarUrl!); }
                 finally { gate.Release(); }
             })).Result;
             for (int i = 0; i < withAvatar.Count; i++)
@@ -1087,7 +1092,7 @@ namespace SIL.Transcriber.Services
                 {
                     List<int> categoryIds = supportingCategoryIds();
                     return dbContext.Artifactcategorys.Where(a =>
-                                    (   a.OrganizationId == null
+                                    (a.OrganizationId == null
                                         || a.OrganizationId == project.OrganizationId
                                         || categoryIds.Contains(a.Id)
                                     ) && !a.Archived);
@@ -1260,8 +1265,7 @@ namespace SIL.Transcriber.Services
                             ref startNext,
                             zipArchive,
                             "supportingprojects",
-                            () =>
-                            {
+                            () => {
                                 List<Project> supportingProjectList = [.. supportingProjects()];
                                 AddJsonEntry(zipArchive, "supportingorgs", supportingOrgs(supportingProjectList));
                                 return supportingProjectList;
@@ -1688,56 +1692,11 @@ namespace SIL.Transcriber.Services
             return ChangesReport(Tables.ToType(Tables.Users), Serialize(online), Serialize(imported));
         }
 
-        private string SectionChangesReport(Section online, Section imported)
-        {
-            return (online.EditorId != imported.EditorId && online.EditorId != null)
-                || (online.TranscriberId != imported.TranscriberId && online.TranscriberId != null)
-                || online.State != imported.State
-                ? ChangesReport(Tables.ToType(Tables.Sections), Serialize(online), Serialize(imported))
-                : "";
-        }
 
-        private string PassageChangesReport(Passage online, Passage imported)
-        {
-            return online.StepComplete != imported.StepComplete
-                ? ChangesReport(Tables.ToType(Tables.Passages), Serialize(online), Serialize(imported))
-                : "";
-        }
 
-        private string MediafileChangesReport(Mediafile online, Mediafile imported)
-        {
-            if (online.Transcription != (imported.Transcription ?? online.Transcription) && online.Transcription != null)
-            {
-                Mediafile copy = (Mediafile)online.ShallowCopy();
-                copy.AudioUrl = "";
-                return ChangesReport(Tables.ToType(Tables.Mediafiles), Serialize(copy), Serialize(imported));
-            }
-            return "";
-        }
 
-        private string DiscussionChangesReport(Discussion online, Discussion imported)
-        {
-            return online.ArtifactCategoryId != imported.ArtifactCategoryId
-                || online.GroupId != imported.GroupId
-                || online.Resolved != imported.Resolved
-                ? ChangesReport(Tables.ToType(Tables.Discussions), Serialize(online), Serialize(imported))
-                : "";
-        }
 
-        private string CommentChangesReport(Comment online, Comment imported)
-        {
-            return online.CommentText != imported.CommentText
-                || online.MediafileId != imported.MediafileId
-                ? ChangesReport(Tables.ToType(Tables.Comments), Serialize(online), Serialize(imported))
-                : "";
-        }
 
-        private string GrpMemChangesReport(Groupmembership online, Groupmembership imported)
-        {
-            return online.FontSize != imported.FontSize
-                ? ChangesReport(Tables.ToType(Tables.GroupMemberships), Serialize(online), Serialize(imported))
-                : "";
-        }
         private static Fileresponse FileNotFound(string sFile)
         {
             return new Fileresponse()
@@ -2098,107 +2057,8 @@ namespace SIL.Transcriber.Services
         }
         private int? ValidArtifactCategory(int? categoryid) { return dbContext.Artifactcategorys.FirstOrDefault(c => c.Id == categoryid)?.Archived ?? true ? null : categoryid == 0 ? 1 : categoryid; }
 
-        private void UpdateDiscussion(
-            Discussion existing,
-            Discussion importing,
-            DateTime sourceDate,
-            List<string> report
-        )
-        {
-            if (!existing.Archived &&
-                (existing.Subject != importing.Subject
-                || existing.MediafileId != importing.MediafileId
-                || existing.ArtifactCategoryId != importing.ArtifactCategoryId
-                || existing.Resolved != importing.Resolved
-                || existing.GroupId != importing.GroupId
-                || existing.UserId != importing.UserId)
-            )
-            {
-                if (existing.DateUpdated > sourceDate)
-                    report.Add(DiscussionChangesReport(existing, importing));
-                existing.Subject = importing.Subject;
-                existing.ArtifactCategoryId = ValidArtifactCategory(importing.ArtifactCategoryId);
-                existing.GroupId = CheckValidId(importing.GroupId);
-                existing.Resolved = importing.Resolved;
-                existing.UserId = CheckValidId(importing.UserId);
-                existing.MediafileId = CheckValidId(importing.MediafileId);
-                existing.OfflineMediafileId = importing.OfflineMediafileId;
-                existing.LastModifiedBy = CheckValidId(importing.LastModifiedBy);
-                existing.LastModifiedByUser = importing.LastModifiedByUser;
-                existing.DateUpdated = DateTime.UtcNow;
-                _ = dbContext.Discussions.Update(existing);
-            }
-        }
 
-        private void UpdateComment(
-            Comment existing,
-            Comment importing,
-            DateTime sourceDate,
-            List<string> report
-        )
-        {
 
-            if (
-                existing.CommentText != importing.CommentText
-                || existing.MediafileId != importing.MediafileId
-                 || existing.Visible != importing.Visible
-            )
-            {
-                if (existing.DateUpdated > sourceDate)
-                    report.Add(CommentChangesReport(existing, importing));
-                existing.CommentText = importing.CommentText;
-                existing.MediafileId = importing.MediafileId;
-                existing.OfflineMediafileId = importing.OfflineMediafileId;
-                existing.OfflineDiscussionId = importing.OfflineDiscussionId;
-                existing.Visible = importing.Visible;
-                existing.DateUpdated = DateTime.UtcNow;
-                existing.Archived = false;
-                existing.LastModifiedByUser = importing.LastModifiedByUser;
-                _ = dbContext.Comments.Update(existing);
-            }
-        }
-
-        private void UpdateMediafile(
-            Mediafile existing,
-            Mediafile importing,
-            DateTime sourceDate,
-            List<string> report
-        )
-        {
-            if (
-                !existing.Archived
-                && (
-                    existing.Transcription != importing.Transcription
-                    || existing.Transcriptionstate != importing.Transcriptionstate
-                    || existing.Segments != importing.Segments
-                    || existing.SourceMediaId != importing.SourceMediaId
-                    || existing.OfflineSourceMediaId != (importing.OfflineSourceMediaId ?? importing.SourceMediaOfflineId)
-                    || existing.SourceSegments != importing.SourceSegments
-                    || existing.VersionNumber != importing.VersionNumber
-                    || existing.Topic != importing.Topic
-                )
-            )
-            {
-                if (existing.DateUpdated > sourceDate)
-                    report.Add(MediafileChangesReport(existing, importing));
-                existing.Link = importing.Link != null ? importing.Link : false;
-                existing.Position = importing.Position;
-                existing.RecordedbyUser = importing.RecordedbyUser;
-                existing.PerformedBy = importing.PerformedBy;
-                existing.Segments = importing.Segments;
-                existing.SourceSegments = importing.SourceSegments;
-                existing.OfflineSourceMediaId = importing.OfflineSourceMediaId ?? importing.SourceMediaOfflineId;
-                existing.Topic = importing.Topic;
-                existing.Transcription = importing.Transcription ?? existing.Transcription;
-                if (importing.Transcriptionstate != null) //from old desktop
-                    existing.Transcriptionstate = importing.Transcriptionstate;
-                existing.LastModifiedBy = importing.LastModifiedBy;
-                existing.LastModifiedByUser = importing.LastModifiedByUser;
-                existing.VersionNumber = importing.VersionNumber;
-                existing.DateUpdated = DateTime.UtcNow;
-                _ = dbContext.Mediafiles.Update(existing);
-            }
-        }
         private static bool IsNumber(string? s)
         {
             return int.TryParse(s, out _);
@@ -2264,9 +2124,20 @@ namespace SIL.Transcriber.Services
 
                     if (myTypeAttribute != null && row.Value != null && myTypeAttribute.Property.CanWrite)
                     {
-                        object? value = ((JsonElement)row.Value).Deserialize(
-                            myTypeAttribute.Property.PropertyType
-                        );
+                        JsonElement element = (JsonElement)row.Value;
+                        Type propertyType = myTypeAttribute.Property.PropertyType;
+                        object? value;
+                        //an id may be sent as a string: a server id ("45"), or a client's offline id, which is the
+                        //sync import's to resolve - not a value here
+                        if (element.ValueKind == JsonValueKind.String
+                            && (propertyType == typeof(int) || propertyType == typeof(int?)))
+                        {
+                            if (!int.TryParse(element.GetString(), out int stringId))
+                                continue;
+                            value = stringId;
+                        }
+                        else
+                            value = element.Deserialize(propertyType);
                         //required (int) ids too - e.g. sectionresource.section-id, whose relationship isn't in the file
                         bool nullableId = myTypeAttribute.Property.PropertyType == typeof(int?);
                         bool isIdAttribute = (nullableId || myTypeAttribute.Property.PropertyType == typeof(int))
@@ -2412,9 +2283,16 @@ namespace SIL.Transcriber.Services
         //The plan a sync file's rows belong to: the ITF file is one project, and every project has one plan.
         //Uses the project id as written in the file, not GetFileProject, which treats a project whose name or org
         //changed on the server (ex. a rename) as new (id 0) - its rows still import under the real id.
+        //A project created offline is found by its offline id (the sync import has added it by now).
         private int SyncFilePlanId(ZipArchive archive)
         {
-            int projectId = ReadFileProject(archive)?.Id ?? 0;
+            Project? fileProject = ReadFileProject(archive);
+            int projectId = fileProject?.Id ?? 0;
+            string? offlineId = fileProject?.OfflineId;
+            if (projectId <= 0 && !string.IsNullOrEmpty(offlineId) && !IsNumber(offlineId))
+                projectId = dbContext.Projects
+                    .Where(p => p.OfflineId == offlineId && !p.Archived)
+                    .OrderBy(p => p.Id).Select(p => p.Id).FirstOrDefault();
             return projectId <= 0 ? 0 : dbContext.Plans
                 .Where(p => p.ProjectId == projectId && !p.Archived && !p.Project.Archived)
                 .Select(p => p.Id).FirstOrDefault();
@@ -2519,419 +2397,9 @@ namespace SIL.Transcriber.Services
             }
             return -1;
         }
-        private int UpdateSections(IList<ResourceObject> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-                Section s = ResourceObjectToResource(ro, new Section());
-                Section? section = dbContext.Sections.Find(s.Id);
-                if (section != null && !section.Archived)
-                {
-                    if (section.DateUpdated > sourceDate)
-                        report.Add(SectionChangesReport(section, s));
-
-                    section.EditorId = s.Editor?.Id;
-                    section.TranscriberId = s.Transcriber?.Id;
-                    section.State = s.State;
-                    section.LastModifiedBy = s.LastModifiedByUser?.Id;
-                    section.LastModifiedByUser = s.LastModifiedByUser;
-                    section.DateUpdated = DateTime.UtcNow;
-                    _ = dbContext.Sections.Update(section);
-                }
-            }
-            return -1;
-        }
-        private int UpdatePassages(IList<ResourceObject> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail, int currentuser)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-                Passage p = ResourceObjectToResource(ro, new Passage());
-                Passage? passage = dbContext.Passages.Find(p.Id);
-                if (
-                    passage != null
-                    && !passage.Archived
-                    && (
-                        passage.StepComplete != p.StepComplete
-                        || passage.State != p.State //we don't use passage state anymore
-                    )
-                )
-                {
-                    if (passage.DateUpdated > sourceDate)
-                    {
-                        report.Add(PassageChangesReport(passage, p));
-                    }
-                    passage.State = p.State; //backward compatibility
-                    passage.StepComplete = p.StepComplete;
-                    passage.LastModifiedBy = p.LastModifiedByUser?.Id;
-                    passage.LastModifiedByUser = p.LastModifiedByUser;
-                    passage.DateUpdated = DateTime.UtcNow;
-                    _ = dbContext.Passages.Update(passage);
-                    Passagestatechange psc =
-                                            new()
-                                            {
-                                                Comments = "Imported", //TODO Localize
-                                                DateCreated = passage.DateUpdated,
-                                                DateUpdated = passage.DateUpdated,
-                                                LastModifiedBy = currentuser,
-                                                PassageId = passage.Id,
-                                                State = passage.State ?? "",
-                                            };
-                    _ = dbContext.Passagestatechanges.Add(psc);
-                }
-            }
-            return -1;
-        }
-        private int CreateOrUpdateDiscussions(IList<ResourceObject> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-                Discussion d = ResourceObjectToResource(ro, new Discussion());
-                if (d.Id > 0)
-                {
-                    Discussion? discussion = dbContext.Discussions.Find(d.Id);
-                    if (discussion != null)
-                        UpdateDiscussion(discussion, d, sourceDate, report);
-                }
-                else
-                {
-                    //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    Discussion? discussion = dbContext.Discussions
-                                            .Where(x => x.OfflineId == d.OfflineId && !x.Archived)
-                                            .FirstOrDefault();
-                    if (discussion == null)
-                    {
-                        _ = dbContext.Discussions.Add(
-                            new Discussion
-                            {
-                                ArtifactCategoryId = ValidArtifactCategory(d.ArtifactCategoryId),
-                                MediafileId = CheckValidId(d.MediafileId),
-                                OfflineId = d.OfflineId,
-                                OfflineMediafileId = d.OfflineMediafileId,
-                                OrgWorkflowStepId = d.OrgWorkflowStepId,
-                                GroupId = d.Group?.Id,
-                                Resolved = d.Resolved,
-                                Segments = d.Segments,
-                                Subject = d.Subject,
-                                UserId = d.User?.Id,
-                                LastModifiedBy = CheckValidId(d.LastModifiedBy),
-                                LastModifiedByUser = d.LastModifiedByUser,
-                                DateCreated = d.DateCreated,
-                                DateUpdated = DateTime.UtcNow,
-                            }
-                        );
-                    }
-                    else
-                    {
-                        UpdateDiscussion(discussion, d, sourceDate, report);
-                    }
-                }
-            }
-            return -1;
-        }
-        private int CreateOrUpdateComments(IList<ResourceObject> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-                Comment c = ResourceObjectToResource(ro, new Comment());
-                if (c.Id > 0)
-                {
-                    Comment? comment = dbContext.Comments.Find(c.Id);
-                    if (comment != null)
-                        UpdateComment(comment, c, sourceDate, report);
-                }
-                else
-                {
-                    //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    Comment? comment = dbContext.Comments
-                        .Where(x => x.OfflineId == c.OfflineId && !x.Archived)
-                        .FirstOrDefault();
-                    if (comment == null)
-                    {
-                        _ = dbContext.Comments.Add(
-                            new Comment
-                            {
-                                OfflineId = c.OfflineId,
-                                OfflineMediafileId = c.OfflineMediafileId,
-                                OfflineDiscussionId = c.OfflineDiscussionId,
-                                DiscussionId =
-                                    c.DiscussionId == 0 ? null : c.DiscussionId,
-                                CommentText = c.CommentText,
-                                MediafileId = c.MediafileId,
-                                LastModifiedBy = c.LastModifiedBy,
-                                LastModifiedByUser = c.LastModifiedByUser,
-                                DateCreated = c.DateCreated,
-                                DateUpdated = DateTime.UtcNow,
-                                Visible = c.Visible,
-                            }
-                        );
-                        //mediafileid will be updated when mediafiles are processed if 0;
-                    }
-                    else
-                        UpdateComment(comment, c, sourceDate, report);
-                }
-            }
-            return -1;
-        }
         private static int? CheckValidId(int? id)
         {
             return id <= 0 ? null : id;
-        }
-        private async Task<int> CreateOrUpdateMediafiles(List<Mediafile> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail, ZipArchive archive)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                Mediafile m = lst[lastIndex];
-                Dictionary<int, int> passageVersions = [];
-                Mediafile? mediafile;
-                if (m.Id > 0)
-                {
-                    mediafile = dbContext.Mediafiles.Find(m.Id);
-                    if (mediafile != null)
-                        UpdateMediafile(mediafile, m, sourceDate, report);
-                }
-                else
-                {
-                    //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    //scoped to the plan: project copy reuses OfflineId (source row id) in each copied plan
-                    mediafile = dbContext.Mediafiles.FirstOrDefault(x => x.PlanId == m.PlanId && x.OfflineId == m.OfflineId && !x.Archived);
-                    if (mediafile == null)
-                    {
-                        if (!Convert.ToBoolean(m.VersionNumber))
-                            m.VersionNumber = 1;
-
-                        /* check the artifacttype */
-                        if (m.PassageId != null && m.IsVernacular)
-                        {
-                            if (
-                                passageVersions.TryGetValue(
-                                    (int)m.PassageId,
-                                    out int existingVersion
-                                )
-                            )
-                            {
-                                m.VersionNumber = existingVersion + 1;
-                            }
-                            else
-                            {
-                                mediafile = dbContext.Mediafiles
-                                    .Where(p =>
-                                            p.PassageId == m.PassageId
-                                            && !p.Archived
-                                            && p.ArtifactTypeId == null //IsVernacular
-                                    )
-                                    .OrderByDescending(p => p.VersionNumber)
-                                    .FirstOrDefault();
-                                if (mediafile != null)
-                                    m.VersionNumber = mediafile.VersionNumber + 1;
-                            }
-                            passageVersions[(int)m.PassageId] = m.VersionNumber ?? 1;
-                        }
-                        string originalS3 = m.S3File??"";
-
-                        m.S3File = await mediaService.GetNewFileNameAsync(m);
-                        await CopyMediaFile(originalS3, m, archive);
-
-                        _ = dbContext.Mediafiles.Add(
-                            new Mediafile
-                            {
-                                ArtifactTypeId = CheckValidId(m.ArtifactTypeId),
-                                ArtifactCategoryId = ValidArtifactCategory(m.ArtifactCategoryId),
-                                AudioUrl = m.AudioUrl,
-                                ContentType = m.ContentType,
-                                Duration = m.Duration,
-                                Filesize = m.Filesize,
-                                OriginalFile = m.OriginalFile,
-                                Languagebcp47 = m.Languagebcp47,
-                                //LastModifiedByUserId = m.LastModifiedByUserId,
-                                Link = m.Link != null ? m.Link : false,
-                                OfflineId = m.OfflineId,
-                                PassageId = CheckValidId(m.PassageId),
-                                PerformedBy = m.PerformedBy,
-                                PlanId = m.PlanId,
-                                Position = m.Position,
-                                ReadyToShare = m.ReadyToShare,
-                                // RecordedbyuserId = m.RecordedbyuserId,
-                                RecordedbyUser = m.RecordedbyUser,
-                                ResourcePassageId = CheckValidId(m.ResourcePassageId),
-                                S3File = m.S3File,
-                                Segments = m.Segments,
-                                Topic = m.Topic,
-                                Transcription = m.Transcription,
-                                Transcriptionstate = m.Transcriptionstate,
-                                VersionNumber = m.VersionNumber,
-                                SourceMediaId = m.SourceMediaId,
-                                OfflineSourceMediaId = m.OfflineSourceMediaId ?? m.SourceMediaOfflineId,
-                                SourceSegments = m.SourceSegments,
-                                LastModifiedBy = m.LastModifiedBy,
-                                LastModifiedByUser = m.LastModifiedByUser,
-                                DateCreated = m.DateCreated,
-                                DateUpdated = DateTime.UtcNow,
-                            }
-                        );
-                        await dbContext.SaveChangesNoTimestampAsync();
-                    }
-                    else
-                        UpdateMediafile(mediafile, m, sourceDate, report);
-                }
-            }
-            return -1;
-        }
-        private int UpdateGroupMemberships(IList<ResourceObject> lst, int startId, DateTime sourceDate, List<string> report, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-
-                Groupmembership gm = ResourceObjectToResource(ro,new Groupmembership());
-                Groupmembership? grpmem = dbContext.Groupmemberships.Find(gm.Id);
-                if (
-                    grpmem != null
-                    && !grpmem.Archived
-                    && grpmem.FontSize != gm.FontSize
-                )
-                {
-                    if (grpmem.DateUpdated > sourceDate)
-                        report.Add(GrpMemChangesReport(grpmem, gm));
-                    grpmem.FontSize = gm.FontSize;
-                    grpmem.LastModifiedBy = gm.LastModifiedBy;
-                    grpmem.LastModifiedByUser = gm.LastModifiedByUser;
-                    grpmem.DateUpdated = DateTime.UtcNow;
-                    _ = dbContext.Groupmemberships.Update(grpmem);
-                }
-            }
-            return -1;
-        }
-        private int CreatePassageStateChanges(IList<ResourceObject> lst, int startId, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-
-                Passagestatechange psc = ResourceObjectToResource(ro, new Passagestatechange());
-                //see if it's already there...
-                IQueryable<Passagestatechange> dups =
-                        dbContext.Passagestatechanges.Where(c =>
-                            c.PassageId == psc.PassageId
-                            && c.DateCreated == psc.DateCreated
-                            && c.State == psc.State);
-                if (!dups.Any())
-                { /* if I send psc in directly, the id goes wonky...must be *something* different in the way it is initialized (tried setting id=0), so copy relevant info here */
-                    _ = dbContext.Passagestatechanges.Add(
-                        new Passagestatechange
-                        {
-                            PassageId = psc.PassageId,
-                            State = psc.State,
-                            DateCreated = psc.DateCreated,
-                            Comments = psc.Comments,
-                            LastModifiedBy = psc.LastModifiedBy,
-                            LastModifiedByUser = psc.LastModifiedByUser,
-                            DateUpdated = DateTime.UtcNow,
-                        }
-                    );
-                }
-            }
-            return -1;
-        }
-        private int CreateIPs(IList<ResourceObject> lst, int startId, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-
-                Intellectualproperty ip = ResourceObjectToResource(ro, new Intellectualproperty());
-                if (ip.Id > 0)
-                {
-                    Intellectualproperty? existing = dbContext.IntellectualPropertys.Find(ip.Id);
-                    if (existing != null)
-                        continue; //do nothing no updateIP currently...
-                }
-                else
-                {
-                    //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    Intellectualproperty? existing = dbContext.IntellectualPropertys
-                                        .Where(x => x.OfflineId == ip.OfflineId && !x.Archived)
-                                        .FirstOrDefault();
-                    if (existing == null)
-                    {
-                        _ = dbContext.IntellectualPropertys.Add(
-                            new Intellectualproperty
-                            {
-                                RightsHolder = ip.RightsHolder,
-                                Notes = ip.Notes,
-                                OfflineMediafileId = ip.OfflineMediafileId,
-                                OrganizationId = ip.Organization?.Id ?? 0,
-                                OfflineId = ip.OfflineId,
-                                ReleaseMediafileId = ip.ReleaseMediafile?.Id,
-                                LastModifiedBy = CheckValidId(ip.LastModifiedBy),
-                                LastModifiedByUser = ip.LastModifiedByUser,
-                                DateCreated = ip.DateCreated,
-                                DateUpdated = DateTime.UtcNow,
-                            }
-                        );
-                    }
-
-                }
-            }
-            return -1;
-        }
-        private int CreateOrgKeyTermTargets(IList<ResourceObject> lst, int startId, DateTime dtBail)
-        {
-            for (int lastIndex = startId; lastIndex < lst.Count; lastIndex++)
-            {
-                if (DateTime.Now > dtBail && lastIndex > startId)
-                    return lastIndex;
-                ResourceObject ro = lst[lastIndex];
-                Orgkeytermtarget tt = ResourceObjectToResource(ro, new Orgkeytermtarget(), "");
-                if (tt.Id == 0)
-                {
-                    //check if it's been uploaded another way (ie. itf and now we're itfs or vice versa)
-                    Orgkeytermtarget? ktt = dbContext.Orgkeytermtargets
-                                        .Where(x => x.OfflineId == tt.OfflineId && !x.Archived)
-                                        .FirstOrDefault();
-                    if (ktt == null)
-                    {
-                        _ = dbContext.Orgkeytermtargets.Add(
-                            new Orgkeytermtarget
-                            {
-                                Organization = tt.Organization,
-                                OrganizationId = tt.Organization?.Id ?? 0,
-                                Term = tt.Term,
-                                Target = tt.Target,
-                                TermIndex = tt.TermIndex,
-                                OfflineId = tt.OfflineId,
-                                OfflineMediafileId = tt.OfflineMediafileId,
-                                MediafileId = tt.Mediafile?.Id, //this won't ever happen...
-                                LastModifiedBy = tt.LastModifiedBy,
-                                LastModifiedByUser = tt.LastModifiedByUser,
-                                DateCreated = tt.DateCreated,
-                                DateUpdated = DateTime.UtcNow,
-                            }
-                        );
-                        //mediafileid will be updated when mediafiles are processed if 0;
-                    }
-                }
-            }
-            return -1;
         }
 
         private async Task<Fileresponse> ProcessSyncFileAsync(
@@ -2968,10 +2436,12 @@ namespace SIL.Transcriber.Services
                 {
                     project = GetFileProject(archive);
 
-                    if (project == null)
+                    //a file of changes to a specific project must say which; one of the files in an .itfs may
+                    //change only organization-level rows
+                    if (project == null && projectid > 0)
                         return ErrorResponse("Project data not present", sFile);
 
-                    if (projectid > 0)
+                    if (projectid > 0 && project != null)
                     {
                         if (projectid != project.Id)
                         {
@@ -2981,7 +2451,7 @@ namespace SIL.Transcriber.Services
                             );
                         }
                     }
-                    if (project.Archived)
+                    if (project != null && project.Id > 0 && dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
                         return ProjectDeletedResponse(project.Name, sFile);
                 }
                 catch (Exception ex)
@@ -2997,16 +2467,15 @@ namespace SIL.Transcriber.Services
             {
                 int startId = -1;
                 start = StartIndex.GetStart(start, ref startId);
-                while (start < archive.Entries.Count && DateTime.Now < dtBail)
+                //the data entries, parents first; applied twice - the second pass only fills in links to rows
+                //that came later in the file. start counts through both passes.
+                List<ZipArchiveEntry> entries = SyncDataEntries(archive);
+                int steps = entries.Count * 2;
+                while (start < steps && DateTime.Now < dtBail)
                 {
-                    ZipArchiveEntry entry = archive.Entries[start];
-
-                    if (!entry.FullName.StartsWith("data"))
-                    {
-                        start++;
-                        continue;
-                    }
-                    string name = Path.GetFileNameWithoutExtension(entry.Name[2..]);
+                    bool relink = start >= entries.Count;
+                    ZipArchiveEntry entry = entries[start % entries.Count];
+                    string name = SyncTableName(entry);
                     string? json = new StreamReader(entry.Open()).ReadToEnd();
                     Document? doc = JsonSerializer.Deserialize<Document>(
                         json,
@@ -3018,71 +2487,20 @@ namespace SIL.Transcriber.Services
                         start++;
                         continue;
                     }
-                    switch (name)
+                    if (name == Tables.Users)
+                        //users are never added by a sync - only their profile fields are updated
+                        startId = relink ? -1 : UpdateUsers(lst, startId, sourceDate, report, dtBail);
+                    else
                     {
-                        case Tables.Users:
-                            startId = UpdateUsers(lst, startId, sourceDate, report, dtBail);
-                            break;
-
-                        case Tables.Sections:
-                            startId = UpdateSections(lst, startId, sourceDate, report, dtBail);
-                            break;
-
-                        case Tables.Passages:
-                            int currentuser = CurrentUser()?.Id ?? 0;
-                            startId = UpdatePassages(lst, startId, sourceDate, report, dtBail, currentuser);
-                            break;
-
-                        case Tables.Discussions:
-                            startId = CreateOrUpdateDiscussions(lst, startId, sourceDate, report, dtBail);
-                            break;
-
-                        case Tables.Comments:
-                            startId = CreateOrUpdateComments(lst, startId, sourceDate, report, dtBail);
-                            break;
-
-                        case Tables.Mediafiles:
-                            List<Mediafile> sorted = [];
-                            foreach (ResourceObject ro in lst)
-                            {
-                                sorted.Add(ResourceObjectToResource(ro, new Mediafile()));
-                            }
-                            sorted.Sort(CompareMediafilesByArtifactTypeVersionDate);
-                            startId = await CreateOrUpdateMediafiles(sorted, startId, sourceDate, report, dtBail, archive);
-                            break;
-
-                        case Tables.GroupMemberships:
-                            startId = UpdateGroupMemberships(lst, startId, sourceDate, report, dtBail);
-                            break;
-
-                        /*  Local changes to project integrations should just stay local
-                        case "projectintegrations":
-                            List<ProjectIntegration> pis = jsonApiDeSerializer.DeserializeList<ProjectIntegration>(data);
-                            break;
-                        */
-
-                        case Tables.PassageStateChanges:
-                            startId = CreatePassageStateChanges(lst, startId, dtBail);
-                            break;
-
-                        case Tables.IntellectualPropertys:
-                            startId = CreateIPs(lst, startId, dtBail);
-                            break;
-
-                        case Tables.OrgKeyTermTargets:
-                            startId = CreateOrgKeyTermTargets(lst, startId, dtBail);
-                            break;
-
-                        default:
-                            startId = -1;
-                            break;
-
+                        Type? type = SyncEntityType(name);
+                        startId = type == null ? -1
+                            : await SyncTableAsync(name, type, lst, startId, sourceDate, report, dtBail, archive, relink);
                     }
                     start = StartIndex.SetStart(start, ref startId);
                 }
                 int ret = await dbContext.SaveChangesNoTimestampAsync();
                 bool complete = false;
-                if (start == archive.Entries.Count)
+                if (start >= steps)
                 {
                     int planId = SyncFilePlanId(archive);
                     if (planId <= 0) //don't return incomplete - the client would keep resuming
@@ -3270,7 +2688,7 @@ namespace SIL.Transcriber.Services
                 if (!map.ContainsKey(id) && s.PlanId == planid)  //supporting sections will not be imported
                 {
                     s.Published = false;
-                    s.PublishTo = "{}";
+                    s.PublishTo = PublishDestinations.None;
                     s.DateUpdated = DateTime.UtcNow;
                     EntityEntry<Section>? t = dbContext.Sections.Add(s);
                     map.Add(id, t.Entity);
@@ -4066,7 +3484,7 @@ namespace SIL.Transcriber.Services
                     foreach (PendingMediaCopy p in batch)
                     {
                         p.M.ReadyToShare = false;
-                        p.M.PublishTo = "{}";
+                        p.M.PublishTo = PublishDestinations.None;
                         p.M.PublishedAs = null;
                         p.M.DateUpdated = DateTime.UtcNow;
                         _ = dbContext.Mediafiles.Add(p.M);
@@ -4546,7 +3964,7 @@ namespace SIL.Transcriber.Services
                                         State = s.State,
                                         Level = s.Level,
                                         Published = false,
-                                        PublishTo = "{}",
+                                        PublishTo = PublishDestinations.None,
                                         OrganizationSchemeId = GetMappedId(Tables.OrganizationSchemes, mapKey, s.OrganizationSchemeId.ToString()), //permissions
                                         GroupId = null, //??permissions
                                         EditorId = null, //deprecated permissions
@@ -4665,7 +4083,7 @@ namespace SIL.Transcriber.Services
                                         S3Folder = m.S3Folder,
                                         S3File = m.S3File,
                                         PublishedAs = null,
-                                        PublishTo = "{}",
+                                        PublishTo = PublishDestinations.None,
                                         ArtifactTypeId = CheckValidId(m.ArtifactTypeId),
                                         ArtifactCategoryId = CheckValidId(m.ArtifactCategoryId) == null ? null :
                                                      sameOrg ? m.ArtifactCategoryId : GetMappedId(Tables.ArtifactCategorys, mapKey, m.ArtifactCategoryId.ToString()),
@@ -5616,7 +5034,7 @@ namespace SIL.Transcriber.Services
                 if (complete)
                 {
                     complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false, () => ArchiveRenderSources(archive));
-                    orgName =dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
+                    orgName = dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
                     if (project is null)
                     {
                         int id = GetSingleId(Tables.Projects, mapKey);
