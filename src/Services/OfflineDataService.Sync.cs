@@ -316,7 +316,7 @@ namespace SIL.Transcriber.Services
             property.IsForeignKey() ? property.GetContainingForeignKeys().FirstOrDefault(fk => fk.Properties.Count == 1) : null;
 
         //points target at the row rawId names - a server id, or an offline id (a row added offline, maybe in this file).
-        //false: no such row (yet)
+        //Returns false when that row isn't there (yet) - the link is left as it was, for the second pass to fill in.
         private bool SyncLinkForeignKey(BaseModel target, IForeignKey fk, string? rawId, List<string> changed)
         {
             IProperty property = fk.Properties[0];
@@ -452,7 +452,8 @@ namespace SIL.Transcriber.Services
             }
         }
 
-        //false: don't add it
+        //What creating the row online does first (defaults, a recording's file). Returns false when the row can't be
+        //added and is skipped (a recording with no plan).
         private async Task<bool> SyncBeforeCreateAsync(BaseModel row, ZipArchive archive)
         {
             switch (row)
