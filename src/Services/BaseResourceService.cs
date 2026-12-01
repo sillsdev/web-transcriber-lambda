@@ -2,8 +2,8 @@
 using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
 using SIL.Transcriber.Services.Contracts;
+using SIL.Transcriber.Utility;
 using System.Net;
-
 
 namespace SIL.Transcriber.Services;
 
@@ -31,7 +31,7 @@ public class BaseResourceService(
                         PlanId = planId,
                         ArtifactTypeId = artifacttypeId,
                         VersionNumber = 1,
-                        PublishTo = default,
+                        PublishTo = PublishDestinations.None,
                         Languagebcp47 = lang,
                         S3File = s3file,
                         S3Folder = folder,
