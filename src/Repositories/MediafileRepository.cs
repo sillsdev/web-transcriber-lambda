@@ -463,7 +463,7 @@ namespace SIL.Transcriber.Repositories
 
             string topic = $"{book} {chapter}";
             int version = (dbContext.Mediafiles
-                .Where(m => m.PlanId == planId && m.ArtifactTypeId == chapterType.Id && m.Topic == topic)
+                .Where(m => m.PlanId == planId && m.ArtifactTypeId == chapterType.Id && m.Topic == topic && !m.Archived)
                 .Max(m => m.VersionNumber) ?? 0) + 1;
             string s3File = $"{book}_c{chapter:000}_chapter_v{version}{PUBLISHED_EXTENSION}";
             List<Mediafile> scriptureMedia = [.. included.Where(i => i.passage.PassagetypeId == null).Select(i => i.media)];
@@ -480,7 +480,7 @@ namespace SIL.Transcriber.Repositories
             string resultQueueUrl;
             try
             {
-                resultQueueUrl = SQSservice.ResolveQueueUrl(queue);
+                resultQueueUrl = await SQSservice.ResolveQueueUrlAsync(queue);
             }
             catch (Exception ex)
             {
@@ -547,9 +547,24 @@ namespace SIL.Transcriber.Repositories
                     }
                 } : null,
             };
-            string sendResult = SQSservice.SendMessage(queue, JsonConvert.SerializeObject(msg), "chapter", $"chapter{chapterMedia.Id}");
+            string sendResult;
+            try
+            {
+                sendResult = await SQSservice.SendMessageAsync(resultQueueUrl, JsonConvert.SerializeObject(msg), "chapter", $"chapter{chapterMedia.Id}");
+            }
+            catch (Exception ex)
+            {
+                // no definite answer from SQS - the job may still have been queued and build the audio, so keep the record
+                Logger.LogError(ex, "Chapter audio {id}: queue outcome unknown", chapterMedia.Id);
+                throw new ChapterAudioException($"Chapter audio for mediafile {chapterMedia.Id} may not have been queued: {ex.Message}", 502);
+            }
             if (sendResult == "error")
             {
+                // SQS rejected the job, so no audio will ever be built: don't leave a playable or published record.
+                // (Remove archives it, and archived chapters don't count toward the next version.)
+                chapterMedia.ReadyToShare = false;
+                chapterMedia.PublishTo = "{}";
+                chapterMedia.PublishedAs = null;
                 dbContext.Mediafiles.Remove(chapterMedia);
                 await dbContext.SaveChangesAsync();
                 throw new ChapterAudioException("Failed to queue chapter audio", 500);

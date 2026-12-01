@@ -154,7 +154,8 @@ namespace SIL.Transcriber.Services
         }
         // Allow the caller to provide either a full queue URL, a queue name, or an ARN.
         // Resolve to a full QueueUrl when needed so the AmazonSQS client always gets a valid URI.
-        public string ResolveQueueUrl(string url)
+        public string ResolveQueueUrl(string url) => ResolveQueueUrlAsync(url).GetAwaiter().GetResult();
+        public async Task<string> ResolveQueueUrlAsync(string url)
         {
             string finalQueueUrl = url ?? string.Empty;
             if (!finalQueueUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -174,16 +175,22 @@ namespace SIL.Transcriber.Services
                     queueName = segs[^1];
                 }
 
-                GetQueueUrlResponse getQueueUrlResp = _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName }).Result;
+                GetQueueUrlResponse getQueueUrlResp = await _client.GetQueueUrlAsync(new GetQueueUrlRequest { QueueName = queueName });
                 finalQueueUrl = getQueueUrlResp.QueueUrl;
             }
             return finalQueueUrl;
         }
-        public string SendMessage(string url, string body, string? deDup, string? groupId)
+        public string SendMessage(string url, string body, string? deDup, string? groupId) =>
+            SendMessageAsync(url, body, deDup, groupId).GetAwaiter().GetResult();
+        // Returns the message id, or "error" when SQS definitely rejected the message (it answered with an error,
+        // e.g. access denied or no such queue). Anything else - a timeout, a dropped connection - is thrown, since
+        // the message may or may not have been queued.
+        // (Awaited rather than .Result, which wrapped the SQS error in an AggregateException this catch never saw.)
+        public async Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId)
         {
             try
             {
-                string finalQueueUrl = ResolveQueueUrl(url);
+                string finalQueueUrl = await ResolveQueueUrlAsync(url);
 
                 SendMessageRequest sendMessageRequest = new ()
                 {
@@ -195,7 +202,7 @@ namespace SIL.Transcriber.Services
                     sendMessageRequest.MessageDeduplicationId = string.Concat(deDup ?? "", Guid.NewGuid().ToString());
 
                 //Logger.LogCritical("***** body {m} groupId {g} deDup {d}", sendMessageRequest.MessageBody, sendMessageRequest.MessageGroupId, sendMessageRequest.MessageDeduplicationId);
-                SendMessageResponse sqsSend = _client.SendMessageAsync(sendMessageRequest).Result;
+                SendMessageResponse sqsSend = await _client.SendMessageAsync(sendMessageRequest);
                 return sqsSend.MessageId;
             }
             catch (AmazonSQSException ex)

@@ -3896,6 +3896,25 @@ namespace SIL.Transcriber.Services
             return mediaEntryIndex.GetValueOrDefault(originalS3File)
                 ?? (originalFile != null ? mediaEntryIndex.GetValueOrDefault(originalFile) : null);
         }
+        //Destination keys handed out in this request, per directory. GetFilename only checks S3, and a batch's copies
+        //run in parallel, so two recordings with the same original filename could both see the same absent key and
+        //overwrite each other's audio. Reserving here makes every non-overwrite destination in the request distinct;
+        //keys from earlier requests are already in S3, where GetFilename finds them.
+        private readonly Dictionary<string, HashSet<string>> reservedS3Keys = [];
+        private async Task<string> ReserveS3FilenameAsync(string dir, string originalFile, bool overwrite, string suffix)
+        {
+            string name = await _S3Service.GetFilename(dir, originalFile, overwrite, suffix);
+            if (overwrite)
+                return name; //shared folders (S3Folder / source media) are meant to reuse the key
+            lock (reservedS3Keys)
+            {
+                if (!reservedS3Keys.TryGetValue(dir, out HashSet<string>? names))
+                    reservedS3Keys[dir] = names = new(StringComparer.Ordinal);
+                while (!names.Add(name))
+                    name = $"{Path.GetFileNameWithoutExtension(name)}__{Guid.NewGuid()}{Path.GetExtension(name)}";
+                return name;
+            }
+        }
         private async Task CopyMediaToS3Async(PendingMediaCopy p, string suffix, bool fromArchive)
         {
             Mediafile m = p.M;
@@ -3907,7 +3926,7 @@ namespace SIL.Transcriber.Services
                         p.CopyIt = !await _S3Service.FileExistsAsync(m.S3File ?? "junk", p.TargetDir);
                     if (p.CopyIt)
                     {
-                        m.S3File = await _S3Service.GetFilename(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
+                        m.S3File = await ReserveS3FilenameAsync(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
                         if (p.Data != null)
                         {
                             p.Data.Position = 0;
@@ -3918,7 +3937,7 @@ namespace SIL.Transcriber.Services
                 }
                 else if (p.CopyIt)
                 {
-                    m.S3File = await _S3Service.GetFilename(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
+                    m.S3File = await ReserveS3FilenameAsync(p.TargetDir, m.OriginalFile ?? "", p.Overwrite, suffix);
                     S3Response response = await _S3Service.CopyFile(p.OriginalS3File, m.S3File, p.SourceDir, p.TargetDir);
                     if (response.Status == HttpStatusCode.OK)
                         m.AudioUrl = _S3Service.SignedUrlForGet(m.S3File ?? "", p.TargetDir, m.ContentType ?? "").Message;
@@ -4899,7 +4918,8 @@ namespace SIL.Transcriber.Services
         private int? OriginalSourceMediaId(string? sourceId) =>
             int.TryParse(sourceId, out int id) && dbContext.Mediafiles.Any(m => m.Id == id && !m.Archived) ? id : null;
         //sameDatabase: the source ids belong to this database (project copy), not an archive that may come from another server
-        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false)
+        //archiveRenderSources: for a file import, the recordings' original render sources (see FixRenderSources)
+        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false, IReadOnlyDictionary<string, string>? archiveRenderSources = null)
         {
             //These tables are processed before mediafiles so update their titles now
             //fix the title media for artifact categories
@@ -4949,9 +4969,69 @@ namespace SIL.Transcriber.Services
                 : GetCopiedId(Tables.Mediafiles, mapKey, m.OfflineSourceMediaId));
 
             dbContext.Mediafiles.UpdateRange(mediafiles);
+            if (DateTime.Now > dtBail)
+                return false;
+
+            FixRenderSources(mapKey, sameDatabase ? SourceRenderSources(mapKey) : archiveRenderSources ?? new Dictionary<string, string>(), sameDatabase);
 
             dbContext.SaveChanges();
             return DateTime.Now <= dtBail && UpdateOfflineIds(dtBail, GetSingleId(Tables.Plans, mapKey));
+        }
+
+        //Render sources are set here, once every recording has a mapping: the export adds referenced media in id order,
+        //so a render source can be later in the same chunk, and the chunk is read before any of it is saved.
+        //renderSources: original recording id -> its original render source id.
+        //They resolve only through the import map - never to a destination row that merely shares the old id.
+        //In the same database, a render source that wasn't copied keeps pointing at the original if it's still live.
+        private void FixRenderSources(string mapKey, IReadOnlyDictionary<string, string> renderSources, bool sameDatabase)
+        {
+            Dictionary<int, string> renderByNewId = [];
+            foreach ((string oldId, string oldRenderId) in renderSources)
+                if (GetCopiedId(Tables.Mediafiles, mapKey, oldId) is int newId)
+                    renderByNewId[newId] = oldRenderId;
+            if (renderByNewId.Count == 0)
+                return;
+            List<int> newIds = [.. renderByNewId.Keys];
+            foreach (Mediafile m in dbContext.Mediafiles.Where(m => newIds.Contains(m.Id)))
+            {
+                string oldRenderId = renderByNewId[m.Id];
+                int? renderId = GetCopiedId(Tables.Mediafiles, mapKey, oldRenderId)
+                    ?? (sameDatabase ? OriginalSourceMediaId(oldRenderId) : null);
+                if (m.RenderSourceMediaId != renderId)
+                {
+                    m.RenderSourceMediaId = renderId;
+                    m.RenderSourceMedia = null;
+                }
+            }
+        }
+        //project copy: the copied recordings' original render sources, from the source rows
+        private Dictionary<string, string> SourceRenderSources(string mapKey)
+        {
+            List<int> oldIds = [.. GetCachedMap(Tables.Mediafiles, mapKey).Keys
+                .Select(k => int.TryParse(k, out int id) ? id : 0).Where(id => id > 0)];
+            return oldIds.Count == 0 ? [] : dbContext.Mediafiles
+                .Where(m => oldIds.Contains(m.Id) && m.RenderSourceMediaId != null)
+                .Select(m => new { m.Id, m.RenderSourceMediaId })
+                .ToList()
+                .ToDictionary(m => m.Id.ToString(), m => m.RenderSourceMediaId!.Value.ToString());
+        }
+        //file import: the recordings' original render sources, read back from the archive's mediafiles entry
+        private Dictionary<string, string> ArchiveRenderSources(ZipArchive archive)
+        {
+            ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(e => e.FullName.StartsWith("data")
+                && e.Name.Length > 2 && Path.GetFileNameWithoutExtension(e.Name[2..]) == Tables.Mediafiles);
+            if (entry == null)
+                return [];
+            using StreamReader reader = new(entry.Open());
+            IList<ResourceObject>? lst = JsonSerializer.Deserialize<Document>(reader.ReadToEnd(), options.SerializerReadOptions)?.Data.ManyValue;
+            Dictionary<string, string> renderSources = [];
+            foreach (ResourceObject ro in lst ?? [])
+            {
+                string renderId = GetRelationshipOrAttributeId<Mediafile>(ro, "render-source-media", "render-source-media-id", "renderSourceMediaId");
+                if (!string.IsNullOrEmpty(ro.Id) && !string.IsNullOrEmpty(renderId) && renderId != "0")
+                    renderSources[ro.Id] = renderId;
+            }
+            return renderSources;
         }
 
         public async Task<Fileresponse> ProcessImportCopyFileAsync(
@@ -5283,8 +5363,11 @@ namespace SIL.Transcriber.Services
                             while (mfMap.Count < totalCount && DateTime.Now < dtBail)
                             {
                                 int skip = mfMap.Count;
+                                //render sources are set in FixEarlyIds once every recording is mapped - here the old id
+                                //could only fall back to an unrelated destination row (or nothing) with the same id
                                 List<Mediafile> chunk = [.. lst.Skip(skip).Take(MediafileChunkSize)
                                     .Select(ro => ResourceObjectToResource(ro, new Mediafile(), mapKey))];
+                                chunk.ForEach(m => { m.RenderSourceMediaId = null; m.RenderSourceMedia = null; });
                                 mfMap = await CopyMediafilesAsync(chunk, plan, mapKey, dtBail, archive);
                                 if (mfMap.Count == skip)
                                     break; //out of time for the next file - continue in the next request
@@ -5523,7 +5606,7 @@ namespace SIL.Transcriber.Services
                 string projName = "";
                 if (complete)
                 {
-                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false);
+                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false, ArchiveRenderSources(archive));
                     orgName =dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
                     if (project is null)
                     {
