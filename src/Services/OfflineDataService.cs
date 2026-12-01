@@ -4918,8 +4918,11 @@ namespace SIL.Transcriber.Services
         private int? OriginalSourceMediaId(string? sourceId) =>
             int.TryParse(sourceId, out int id) && dbContext.Mediafiles.Any(m => m.Id == id && !m.Archived) ? id : null;
         //sameDatabase: the source ids belong to this database (project copy), not an archive that may come from another server
-        //archiveRenderSources: for a file import, the recordings' original render sources (see FixRenderSources)
-        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false, IReadOnlyDictionary<string, string>? archiveRenderSources = null)
+        //id-map marker (not a table): this import's render sources are set
+        private const string RenderSourcesFixed = "rendersourcesfixed";
+        //archiveRenderSources: for a file import, reads the recordings' original render sources (see FixRenderSources).
+        //Only called when that step runs - it inflates and parses the whole media entry.
+        private bool FixEarlyIds(string mapKey, DateTime dtBail, bool sameDatabase = false, Func<IReadOnlyDictionary<string, string>>? archiveRenderSources = null)
         {
             //These tables are processed before mediafiles so update their titles now
             //fix the title media for artifact categories
@@ -4972,7 +4975,13 @@ namespace SIL.Transcriber.Services
             if (DateTime.Now > dtBail)
                 return false;
 
-            FixRenderSources(mapKey, sameDatabase ? SourceRenderSources(mapKey) : archiveRenderSources ?? new Dictionary<string, string>(), sameDatabase);
+            //once per import: a retried finalization finds the marker and doesn't reread the archive's media entry.
+            //The marker is saved with the render sources, so it's only there if they were.
+            if (GetSingleId(RenderSourcesFixed, mapKey) == 0)
+            {
+                FixRenderSources(mapKey, sameDatabase ? SourceRenderSources(mapKey) : archiveRenderSources?.Invoke() ?? new Dictionary<string, string>(), sameDatabase);
+                SaveId(RenderSourcesFixed, "done", 1, mapKey, false);
+            }
 
             dbContext.SaveChanges();
             return DateTime.Now <= dtBail && UpdateOfflineIds(dtBail, GetSingleId(Tables.Plans, mapKey));
@@ -5606,7 +5615,7 @@ namespace SIL.Transcriber.Services
                 string projName = "";
                 if (complete)
                 {
-                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false, ArchiveRenderSources(archive));
+                    complete = FixEarlyIds(mapKey, dtBail, sameDatabase: false, () => ArchiveRenderSources(archive));
                     orgName =dbContext.Organizations.Find(orgid)?.Name ?? orgid.ToString();
                     if (project is null)
                     {

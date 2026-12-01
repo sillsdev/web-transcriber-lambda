@@ -180,36 +180,54 @@ namespace SIL.Transcriber.Services
             }
             return finalQueueUrl;
         }
-        public string SendMessage(string url, string body, string? deDup, string? groupId) =>
-            SendMessageAsync(url, body, deDup, groupId).GetAwaiter().GetResult();
-        // Returns the message id, or "error" when SQS definitely rejected the message (it answered with an error,
-        // e.g. access denied or no such queue). Anything else - a timeout, a dropped connection - is thrown, since
-        // the message may or may not have been queued.
-        // (Awaited rather than .Result, which wrapped the SQS error in an AggregateException this catch never saw.)
-        public async Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId)
+        // Returns the message id. Any failure is thrown, including a rejection by SQS (AmazonSQSException), so callers
+        // that don't check the result (exports, BibleBrain) never report a job that wasn't queued.
+        // (GetAwaiter().GetResult() throws the AWS exception itself; .Result wrapped it in an AggregateException.)
+        public string SendMessage(string url, string body, string? deDup, string? groupId)
         {
             try
             {
-                string finalQueueUrl = await ResolveQueueUrlAsync(url);
-
-                SendMessageRequest sendMessageRequest = new ()
-                {
-                    QueueUrl = finalQueueUrl,
-                    MessageBody = body,
-                    MessageGroupId = groupId,
-                };
-                if (finalQueueUrl.EndsWith("fifo", StringComparison.OrdinalIgnoreCase))
-                    sendMessageRequest.MessageDeduplicationId = string.Concat(deDup ?? "", Guid.NewGuid().ToString());
-
-                //Logger.LogCritical("***** body {m} groupId {g} deDup {d}", sendMessageRequest.MessageBody, sendMessageRequest.MessageGroupId, sendMessageRequest.MessageDeduplicationId);
-                SendMessageResponse sqsSend = await _client.SendMessageAsync(sendMessageRequest);
-                return sqsSend.MessageId;
+                return SendCoreAsync(url, body, deDup, groupId).GetAwaiter().GetResult();
             }
             catch (AmazonSQSException ex)
             {
                 Logger.LogError("SendMessageError {e} {m}", ex.Message, ex.InnerException?.Message);
+                throw;
+            }
+        }
+        // Returns the message id, or "error" when SQS definitely rejected the message: a 4xx answer (access denied,
+        // no such queue, invalid request, throttled) means the request wasn't carried out. Anything else is thrown,
+        // since the message may or may not have been queued: a 5xx (SQS's own failure can come after it stored the
+        // message), a timeout, a dropped connection. (Chapter audio uses this to tell the two apart.)
+        public async Task<string> SendMessageAsync(string url, string body, string? deDup, string? groupId)
+        {
+            try
+            {
+                return await SendCoreAsync(url, body, deDup, groupId);
+            }
+            catch (AmazonSQSException ex) when (IsRejection(ex))
+            {
+                Logger.LogError("SendMessageError {status} {e} {m}", ex.StatusCode, ex.Message, ex.InnerException?.Message);
                 return "error";
             }
+        }
+        private static bool IsRejection(AmazonSQSException ex) => (int)ex.StatusCode is >= 400 and < 500;
+        private async Task<string> SendCoreAsync(string url, string body, string? deDup, string? groupId)
+        {
+            string finalQueueUrl = await ResolveQueueUrlAsync(url);
+
+            SendMessageRequest sendMessageRequest = new ()
+            {
+                QueueUrl = finalQueueUrl,
+                MessageBody = body,
+                MessageGroupId = groupId,
+            };
+            if (finalQueueUrl.EndsWith("fifo", StringComparison.OrdinalIgnoreCase))
+                sendMessageRequest.MessageDeduplicationId = string.Concat(deDup ?? "", Guid.NewGuid().ToString());
+
+            //Logger.LogCritical("***** body {m} groupId {g} deDup {d}", sendMessageRequest.MessageBody, sendMessageRequest.MessageGroupId, sendMessageRequest.MessageDeduplicationId);
+            SendMessageResponse sqsSend = await _client.SendMessageAsync(sendMessageRequest);
+            return sqsSend.MessageId;
         }
 
     }

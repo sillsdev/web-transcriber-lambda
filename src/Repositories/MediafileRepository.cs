@@ -462,8 +462,11 @@ namespace SIL.Transcriber.Repositories
             List<string> inputKeys = [.. included.Select(i => $"{i.media.S3Folder?.TrimEnd('/') ?? planFolder}/{i.media.S3File}")];
 
             string topic = $"{book} {chapter}";
+            // every chapter with a storage key counts, archived or not - its audio may exist and must not be overwritten.
+            // Only a rejected job (key cleared, never built) gives its version back.
             int version = (dbContext.Mediafiles
-                .Where(m => m.PlanId == planId && m.ArtifactTypeId == chapterType.Id && m.Topic == topic && !m.Archived)
+                .Where(m => m.PlanId == planId && m.ArtifactTypeId == chapterType.Id && m.Topic == topic
+                            && m.S3File != null && m.S3File != "")
                 .Max(m => m.VersionNumber) ?? 0) + 1;
             string s3File = $"{book}_c{chapter:000}_chapter_v{version}{PUBLISHED_EXTENSION}";
             List<Mediafile> scriptureMedia = [.. included.Where(i => i.passage.PassagetypeId == null).Select(i => i.media)];
@@ -561,10 +564,12 @@ namespace SIL.Transcriber.Repositories
             if (sendResult == "error")
             {
                 // SQS rejected the job, so no audio will ever be built: don't leave a playable or published record.
-                // (Remove archives it, and archived chapters don't count toward the next version.)
+                // Remove archives it; clearing its storage key marks it as never built, so the next build may reuse
+                // the version (and key) - nothing was written there.
                 chapterMedia.ReadyToShare = false;
                 chapterMedia.PublishTo = "{}";
                 chapterMedia.PublishedAs = null;
+                chapterMedia.S3File = null;
                 dbContext.Mediafiles.Remove(chapterMedia);
                 await dbContext.SaveChangesAsync();
                 throw new ChapterAudioException("Failed to queue chapter audio", 500);
