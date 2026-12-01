@@ -62,12 +62,18 @@ namespace SIL.Transcriber.Services
         //never taken from the file - the server owns these. date-updated is when the server saved it (SyncSaveChangesAsync)
         private static readonly HashSet<string> SyncIgnoredAttributes =
             ["id-list", "date-updated", "last-modified-origin", "offline-id", "slug"];
+        //...and per type. s3folder: the client doesn't know about it - a recording's file goes in its plan's folder
+        //(a folder from the file would let it write over another plan's recordings)
+        private static readonly Dictionary<Type, HashSet<string>> SyncIgnoredTypeAttributes = new()
+        {
+            { typeof(Mediafile), ["s3folder"] },
+        };
 
         //taken from the file for a new row only - an existing row keeps the server's
         private static readonly HashSet<string> SyncCreateOnlyForAll = ["date-created"]; //when the client made it
         private static readonly Dictionary<Type, HashSet<string>> SyncCreateOnlyAttributes = new()
         {
-            { typeof(Mediafile), ["audio-url", "s3file", "s3folder", "eaf-url", "published-as", "original-file"] },
+            { typeof(Mediafile), ["audio-url", "s3file", "eaf-url", "published-as", "original-file"] },
         };
 
 
@@ -123,8 +129,7 @@ namespace SIL.Transcriber.Services
                 }
                 return;
             }
-            if (onlyMissing && graphic.ResourceId > 0)
-                return;
+            //the relink pass applies it even over a resource the graphic already has: the client's change replaced it
             Type? type = SyncGraphicResourceType(graphic.ResourceType);
             if (type == null)
                 return;
@@ -148,6 +153,48 @@ namespace SIL.Transcriber.Services
             {
                 Logger.LogWarning("Sync import: graphic {Id} info not readable: {Msg}", graphic.OfflineId ?? graphic.Id.ToString(), ex.Message);
             }
+        }
+
+        //a table's rows as the import reads them: attribute values left as json (SyncApplyAttributes reads them)
+        private static readonly JsonSerializerOptions SyncReadOptions = ((IJsonApiOptions)new JsonApiOptions()).SerializerReadOptions;
+        private static IList<ResourceObject> SyncReadRows(ZipArchiveEntry entry) =>
+            JsonSerializer.Deserialize<Document>(new StreamReader(entry.Open()).ReadToEnd(), SyncReadOptions)?.Data.ManyValue ?? [];
+
+        private static bool SyncPropagates(Section section) =>
+            section.PublishTo?.Contains(PublishDestinations.Keys.Propagate) ?? false;
+
+        //once the whole file is in (rows, links, offline ids): the publishing of the file's sections that propagate
+        //to their recordings, as saving them online does - now that their new passages and recordings are there
+        private async Task SyncPropagateSectionsAsync(ZipArchive archive)
+        {
+            ZipArchiveEntry? entry = SyncDataEntries(archive).FirstOrDefault(e => SyncTableName(e) == Tables.Sections);
+            if (entry == null)
+                return;
+            bool resave = false;
+            foreach (ResourceObject ro in SyncReadRows(entry))
+            {
+                if (SyncFindExisting(typeof(Section), ro) is not Section { Archived: false } section || !SyncPropagates(section))
+                    continue;
+                try
+                {
+                    //what it was before isn't known on a resumed import - none, so the change is seen, as at the first save
+                    Section before = (Section)section.ShallowCopy();
+                    before.PublishTo = PublishDestinations.None;
+                    string? publishTo = section.PublishTo;
+                    _ = await SyncCheckSectionPublish(section, before);
+                    if (section.PublishTo != publishTo) //Propagate is taken out once it's done
+                    {
+                        section.DateUpdated = DateTime.UtcNow;
+                        resave = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Sync import: publishing section {Id} failed", section.Id);
+                }
+            }
+            if (resave)
+                await SyncSaveChangesAsync();
         }
 
         private Task<bool> SyncCheckSectionPublish(Section section, Section before) =>
@@ -269,6 +316,7 @@ namespace SIL.Transcriber.Services
                 return;
             HashSet<string> createOnly = isNew ? []
                 : [.. SyncCreateOnlyForAll, .. SyncCreateOnlyAttributes.GetValueOrDefault(target.GetType()) ?? []];
+            HashSet<string> ignored = SyncIgnoredTypeAttributes.GetValueOrDefault(target.GetType()) ?? [];
             foreach (KeyValuePair<string, object?> row in ro.Attributes)
             {
                 //a value that isn't there never clears the server's
@@ -276,7 +324,8 @@ namespace SIL.Transcriber.Services
                     continue;
                 AttrAttribute? attr = SyncAttr(rt, row.Key);
                 if (attr == null || !attr.Property.CanWrite
-                    || SyncIgnoredAttributes.Contains(attr.PublicName) || createOnly.Contains(attr.PublicName))
+                    || SyncIgnoredAttributes.Contains(attr.PublicName) || ignored.Contains(attr.PublicName)
+                    || createOnly.Contains(attr.PublicName))
                     continue;
                 IProperty? property = et.FindProperty(attr.Property.Name);
                 if (property == null || property.IsPrimaryKey()) //not stored
@@ -342,11 +391,15 @@ namespace SIL.Transcriber.Services
             return true;
         }
 
-        //the relink pass for id attributes: an offline id whose row came later in the file
+        //the relink pass for id attributes: an offline id whose row came later in the file. It's applied even over a
+        //link the row already has - the client's change replaces it (ex. a new title recording), as the first pass
+        //would have if the row had been there. Read again from the file, so a resumed import does the same.
         private void SyncRelinkIdAttributes(BaseModel target, ResourceObject ro, ResourceType rt, IEntityType et, List<string> changed)
         {
             if (ro.Attributes == null)
                 return;
+            //a relationship sets the same link after the id attribute, so it wins - as in the first pass
+            HashSet<IForeignKey> byRelationship = SyncRelationshipForeignKeys(ro, rt, et);
             foreach (KeyValuePair<string, object?> row in ro.Attributes)
             {
                 if (row.Value is not JsonElement { ValueKind: JsonValueKind.String } element)
@@ -356,16 +409,32 @@ namespace SIL.Transcriber.Services
                     continue;
                 AttrAttribute? attr = SyncAttr(rt, row.Key);
                 IProperty? property = attr == null ? null : et.FindProperty(attr.Property.Name);
-                if (property == null || SyncForeignKeyOf(property) is not IForeignKey fk)
-                    continue;
-                object? current = property.PropertyInfo?.GetValue(target);
-                if (current is int currentId && currentId > 0)
+                if (property == null || SyncForeignKeyOf(property) is not IForeignKey fk || byRelationship.Contains(fk))
                     continue;
                 _ = SyncLinkForeignKey(target, fk, rawId, changed);
             }
         }
 
-        //onlyMissing: the relink pass - fill in links that couldn't be resolved the first time, change nothing else
+        //the foreign keys the row's to-one relationships set
+        private static HashSet<IForeignKey> SyncRelationshipForeignKeys(ResourceObject ro, ResourceType rt, IEntityType et)
+        {
+            HashSet<IForeignKey> fks = [];
+            if (ro.Relationships == null)
+                return fks;
+            foreach (KeyValuePair<string, RelationshipObject?> row in ro.Relationships)
+            {
+                if (row.Value == null || !row.Value.Data.IsAssigned || row.Value.Data.ManyValue != null)
+                    continue;
+                RelationshipAttribute? rel = rt.Relationships.FirstOrDefault(r => r.PublicName == row.Key)
+                    ?? rt.Relationships.FirstOrDefault(r => r.PublicName == row.Key.CamelToKebab());
+                if (rel is HasOneAttribute && et.FindNavigation(rel.Property.Name) is { IsOnDependent: true } nav)
+                    _ = fks.Add(nav.ForeignKey);
+            }
+            return fks;
+        }
+
+        //onlyMissing: the relink pass - apply the offline-id links that couldn't be resolved the first time (even over
+        //the link the row had, which the client's change replaced), change nothing else
         private bool SyncApplyRelationships(BaseModel target, ResourceObject ro, ResourceType rt, IEntityType et, List<string> changed, bool onlyMissing)
         {
             bool unresolved = false;
@@ -388,9 +457,6 @@ namespace SIL.Transcriber.Services
                 if (onlyMissing)
                 {
                     if (rawId == null || int.TryParse(rawId, out _))
-                        continue;
-                    object? current = fkInfo != null ? fkInfo.GetValue(target) : (rel.Property.GetValue(target) as BaseModel)?.Id;
-                    if (current is int currentId && currentId > 0)
                         continue;
                 }
                 if (rawId != null && SyncLinkForeignKey(target, nav.ForeignKey, rawId, changed))
@@ -467,8 +533,19 @@ namespace SIL.Transcriber.Services
                     //the file, as online: none for text, or for a resource's recording (it shares the resource's
                     //file); fetched for a link; else it's in the sync file under its own name (online the client
                     //uploads it to a new name)
-                    if (!(m.ContentType?.StartsWith("text") ?? false) && m.ResourcePassageId == null
-                        && !await mediaService.FetchS3LinkAsync(m))
+                    bool needsFile = !(m.ContentType?.StartsWith("text") ?? false) && m.ResourcePassageId == null;
+                    try
+                    {
+                        if (needsFile && await mediaService.FetchS3LinkAsync(m))
+                            needsFile = false;
+                    }
+                    catch (LinkNotAllowedException e)
+                    {
+                        //online the create is refused; here the rest of the file still goes in
+                        Logger.LogWarning("Sync import: recording {Id} not added - {Reason}: {Url}", m.OfflineId, e.Reason, e.Url);
+                        return false;
+                    }
+                    if (needsFile)
                     {
                         string originalS3 = m.S3File ?? "";
                         m.S3File = await mediaService.GetNewFileNameAsync(m);
@@ -492,7 +569,7 @@ namespace SIL.Transcriber.Services
                 case Invitation inv when inv.Accepted && changed.Contains(nameof(Invitation.Accepted)):
                     SyncAcceptInvitation(inv);
                     break;
-                case Mediafile m when m.ReadyToShare:
+                case Mediafile m when m.ReadyToShare && !m.Archived:
                     syncToPublish.Add(m); //as an online update would - after it's saved
                     break;
             }
@@ -542,13 +619,20 @@ namespace SIL.Transcriber.Services
         private async Task SyncSaveChangesAsync()
         {
             DateTime now = DateTime.UtcNow;
+            List<EntityEntry> added = [];
             foreach (EntityEntry entry in dbContext.ChangeTracker.Entries()
                 .Where(e => e.State is EntityState.Added or EntityState.Modified))
             {
                 if (entry.Entity is ITrackDate row)
                     row.DateUpdated = now;
+                //the database makes a new team's and plan's slug - a recording's folder is built from them
+                if (entry.State == EntityState.Added && entry.Entity is Organization or Plan)
+                    added.Add(entry);
             }
             _ = await dbContext.SaveChangesNoTimestampAsync();
+            //as the copy import does: read them again, or the recordings that follow go in a folder without the slug
+            foreach (EntityEntry entry in added)
+                await entry.ReloadAsync();
         }
 
         private async Task SyncSaveAsync()
@@ -575,6 +659,10 @@ namespace SIL.Transcriber.Services
                 {
                     if (row is Section section)
                     {
+                        //propagating publishes the section's recordings - wait for the rest of the file (its passages
+                        //and recordings come later). Propagate stays in PublishTo until then, so a resume still has it.
+                        if (SyncPropagates(section))
+                            continue;
                         string? publishTo = section.PublishTo;
                         _ = await SyncCheckSectionPublish(section, before as Section ?? new Section());
                         if (section.PublishTo != publishTo) //Propagate is taken out once it's done
@@ -726,7 +814,12 @@ namespace SIL.Transcriber.Services
                             same.DateUpdated = DateTime.UtcNow;
                         }
                         if (!string.IsNullOrEmpty(ro.Id))
+                        {
+                            //saved with it, so a resumed import still finds it under the client's id. Another client's
+                            //offline id it may have had isn't needed: that client knows the row by its id now
+                            same.OfflineId = ro.Id;
                             syncRowsByOfflineId[SyncKey(type, ro.Id)] = same;
+                        }
                         await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report, currentUser);
                         pending++;
                         continue;
