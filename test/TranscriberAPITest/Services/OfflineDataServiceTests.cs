@@ -688,6 +688,12 @@ public class OfflineDataServiceTests
             new Intellectualproperty { Id = 81, OrganizationId = 61, OfflineMediafileId = "X" },
             new Intellectualproperty { Id = 82, OrganizationId = 71, OfflineMediafileId = "X" },
             new Intellectualproperty { Id = 83, OrganizationId = 61, OfflineMediafileId = "no-such-recording" });
+        db.Orgkeytermtargets.Add(new Orgkeytermtarget { Id = 85, OrganizationId = 61, Term = "term", OfflineMediafileId = "X" });
+        // "Y" is only in plan 602
+        db.Mediafiles.Add(new Mediafile { Id = 6025, PlanId = 602, OfflineId = "Y", ContentType = "audio/wav" });
+        db.Discussions.Add(new Discussion { Id = 95, OrgWorkflowStepId = 69, OfflineMediafileId = "Y" });
+        db.Comments.Add(new Comment { Id = 96, DiscussionId = 95, OfflineMediafileId = "Y" });
+        // "X" is in plans 601, 602 and 701 - a discussion has no plan of its own, so this import can't claim it
         db.Discussions.Add(new Discussion { Id = 91, OrgWorkflowStepId = 69, OfflineMediafileId = "X" });
         db.Comments.Add(new Comment { Id = 92, DiscussionId = 91, OfflineMediafileId = "X" });
         // a comment on a discussion whose recording is in plan 601 belongs to that plan, not this import
@@ -705,15 +711,50 @@ public class OfflineDataServiceTests
         Assert.True(complete);
         Assert.Equal(6020, db.Mediafiles.Single(m => m.Id == 6030).SourceMediaId);              // same plan
         Assert.Null(db.Mediafiles.Single(m => m.Id == 6031).SourceMediaId);                     // other plan: left for its own import
-        Assert.Equal(6020, db.IntellectualPropertys.Single(i => i.Id == 81).ReleaseMediafileId); // the plan's org
+        Assert.Equal(6010, db.IntellectualPropertys.Single(i => i.Id == 81).ReleaseMediafileId); // anywhere in the plan's org (lowest id)
+        Assert.Equal(6010, db.Orgkeytermtargets.Single(k => k.Id == 85).MediafileId);
         Assert.Equal("X", db.IntellectualPropertys.Single(i => i.Id == 82).OfflineMediafileId); // other org: untouched
         Intellectualproperty noCandidate = db.IntellectualPropertys.Single(i => i.Id == 83);       // nothing to match: untouched
         Assert.Equal("no-such-recording", noCandidate.OfflineMediafileId);
         Assert.Equal(noCandidateUpdated, noCandidate.DateUpdated);
-        Assert.Equal(6020, db.Discussions.Single(d => d.Id == 91).MediafileId);
-        Assert.Equal(6020, db.Comments.Single(c => c.Id == 92).MediafileId);
+        Assert.Equal(6025, db.Discussions.Single(d => d.Id == 95).MediafileId);                 // only in this plan
+        Assert.Equal(6025, db.Comments.Single(c => c.Id == 96).MediafileId);
+        Assert.Null(db.Discussions.Single(d => d.Id == 91).MediafileId);                        // in other plans too: pending
+        Assert.Equal("X", db.Discussions.Single(d => d.Id == 91).OfflineMediafileId);
+        Assert.Equal("X", db.Comments.Single(c => c.Id == 92).OfflineMediafileId);
         Assert.Equal("X", db.Comments.Single(c => c.Id == 94).OfflineMediafileId);              // discussion in plan 601: untouched
         Assert.Null(db.Comments.Single(c => c.Id == 94).MediafileId);
+    }
+
+    [Fact]
+    public async Task SyncFilePlanId_FindsPlanWhenProjectWasRenamedOnServer()
+    {
+        // the desktop's sync file still has the old project name
+        await using ServiceProvider provider = BuildServiceProvider($"sync-plan-{Guid.NewGuid():N}");
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+        SeedLookupData(db);
+        SeedCurrentUser(db);
+        db.Organizations.Add(new Organization { Id = 51, Name = "Org", OwnerId = 1, Slug = "org-51" });
+        db.Projects.Add(new Project { Id = 52, Name = "New Name", OrganizationId = 51, OwnerId = 1, ProjecttypeId = 1 });
+        db.Plans.Add(new Plan { Id = 53, Name = "Plan", Slug = "plan-53", ProjectId = 52, OwnerId = 1, PlantypeId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        using MemoryStream stream = new();
+        using (ZipArchive write = new(stream, ZipArchiveMode.Create, true))
+            AddJsonEntry(write, "data/D_projects.json",
+                [new Project { Id = 52, Name = "Old Name", OrganizationId = 51, ProjecttypeId = 1, Projecttype = new Projecttype { Id = 1, Name = "Story" } }],
+                scope.ServiceProvider);
+        using ZipArchive archive = OpenArchive(stream.ToArray());
+
+        OfflineDataService service = (OfflineDataService)scope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+        object? Call(string method) => typeof(OfflineDataService)
+            .GetMethod(method, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(service, [archive]);
+
+        Assert.Equal(0, ((Project?)Call("GetFileProject"))?.Id); // the rename makes GetFileProject treat it as new
+        Assert.Equal(53, (int)Call("SyncFilePlanId")!);           // but the rows' plan is still found
     }
 
     private static ServiceProvider BuildServiceProvider(string databaseName)
