@@ -711,11 +711,27 @@ namespace SIL.Transcriber.Services
             }
         }
 
-        private async Task SyncUpdateAsync(BaseModel existing, ResourceObject ro, ResourceType rt, IEntityType et,
-            bool archived, DateTime sourceDate, List<string> report)
+        //the client making this request (its x-fp header) - replaceable so tests can be a client
+        public string? SyncClientFingerprint { get; set; } = httpContextAccessor.HttpContext?.GetFP();
+
+        //changed on the server since the client last pulled data changes - by anyone but this client. Its own online
+        //saves (ex. just before the connection dropped) aren't a conflict: same user and fingerprint, the rule
+        //data-changes uses to leave a client's own changes out
+        private bool SyncChangedOnline(BaseModel existing, DateTime sourceDate, int currentUser)
         {
-            //changed on the server since the client last synced: the client's change still wins, but say so
-            BaseModel? online = existing.DateUpdated > sourceDate ? (BaseModel)existing.ShallowCopy() : null;
+            if (!(existing.DateUpdated > sourceDate))
+                return false;
+            string? fingerprint = SyncClientFingerprint;
+            bool ownSave = currentUser > 0 && !string.IsNullOrEmpty(fingerprint)
+                && existing.LastModifiedBy == currentUser && existing.LastModifiedOrigin == fingerprint;
+            return !ownSave;
+        }
+
+        private async Task SyncUpdateAsync(BaseModel existing, ResourceObject ro, ResourceType rt, IEntityType et,
+            bool archived, DateTime sourceDate, List<string> report, int currentUser)
+        {
+            //changed online by someone else since the client last synced: the client's change still wins, but say so
+            BaseModel? online = SyncChangedOnline(existing, sourceDate, currentUser) ? (BaseModel)existing.ShallowCopy() : null;
             BaseModel? before = existing is Section ? (BaseModel)existing.ShallowCopy() : null;
             List<string> changed = [];
             if (archived)
@@ -804,7 +820,7 @@ namespace SIL.Transcriber.Services
                     //deleted on the server: the client's change to it is dropped
                     if (SyncIsArchived(existing))
                         continue;
-                    await SyncUpdateAsync(existing, ro, rt, et, SyncArchivedFlag(ro), sourceDate, report);
+                    await SyncUpdateAsync(existing, ro, rt, et, SyncArchivedFlag(ro), sourceDate, report, currentUser);
                     pending++;
                 }
                 //a server id that isn't there, or a row deleted before it ever reached the server
@@ -831,7 +847,7 @@ namespace SIL.Transcriber.Services
                             same.OfflineId = ro.Id;
                             syncRowsByOfflineId[SyncKey(type, ro.Id)] = same;
                         }
-                        await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report);
+                        await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report, currentUser);
                         pending++;
                         continue;
                     }

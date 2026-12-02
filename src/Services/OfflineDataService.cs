@@ -2449,14 +2449,12 @@ namespace SIL.Transcriber.Services
                 if (project == null && projectid > 0)
                     return ErrorResponse("Project data not present", sFile);
 
-                if (projectid > 0 && project != null)
-                {
-                    if (projectid != project.Id)
-                        return NotCurrentProjectResponse(project.Name, sFile);
-                    if (dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
-                        return ProjectDeletedResponse(project.Name, sFile);
-                }
-                return null;
+                if (projectid > 0 && project != null && projectid != project.Id)
+                    return NotCurrentProjectResponse(project.Name, sFile);
+                //checked with or without a project id - an .itfs imports with none
+                bool deleted = project != null && project.Id > 0
+                    && dbContext.Projects.Any(p => p.Id == project.Id && p.Archived);
+                return deleted ? ProjectDeletedResponse(project!.Name, sFile) : null;
             }
             catch (Exception ex)
             {

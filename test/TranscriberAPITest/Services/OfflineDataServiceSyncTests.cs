@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -1285,5 +1286,55 @@ public partial class OfflineDataServiceTests
         Assert.Equal(HttpStatusCode.UnprocessableEntity, calls[^1].Status);
         Assert.Contains("deleted.itf", calls[^1].Message);
         Assert.Contains("Deleted project", calls[^1].Message);
+    }
+
+    //the section saved online after the client's last pull, then changed offline. Only someone else's save is a
+    //conflict: the client's own (same user, same x-fp) isn't, even though it came after the pull
+    [Theory]
+    [InlineData("client-a", null, false)]       //this client saved it just before the connection dropped
+    [InlineData("client-b", null, true)]        //the same user, on another device
+    [InlineData("client-a", 2, true)]           //someone else
+    [InlineData(null, null, true)]              //a request that doesn't say which client it is
+    public async Task ImportSync_ChangedOnline_ByThisClientItself_IsNotAConflict(string? syncingClient, int? savedBy, bool reported)
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Users.Add(new User { Id = 2, Name = "Someone else", Email = "else@example.com", ExternalId = "else" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        //an online save from client-a: stamped with its user, its fingerprint and the time
+        IHttpContextAccessor http = provider.GetRequiredService<IHttpContextAccessor>();
+        http.HttpContext = new DefaultHttpContext();
+        http.HttpContext.Request.Headers["x-fp"] = "client-a";
+        await using (AsyncServiceScope online = provider.CreateAsyncScope())
+        {
+            AppDbContext onlineDb = (AppDbContext)online.ServiceProvider.GetRequiredService<AppDbContextResolver>().GetContext();
+            onlineDb.Sections.Single(x => x.Id == 45).Name = "Saved online";
+            await onlineDb.SaveChangesAsync(TestContext.Current.CancellationToken);
+            Section saved = onlineDb.Sections.AsNoTracking().Single(x => x.Id == 45);
+            Assert.Equal("client-a", saved.LastModifiedOrigin);
+            Assert.Equal(1, saved.LastModifiedBy);
+            Assert.True(saved.DateUpdated > LastSync);
+            if (savedBy != null)
+            {
+                Section other = onlineDb.Sections.Single(x => x.Id == 45);
+                other.LastModifiedBy = savedBy;
+                other.LastModifiedOrigin = "client-a";
+                await onlineDb.SaveChangesNoTimestampAsync(TestContext.Current.CancellationToken);
+            }
+        }
+        if (syncingClient == null)
+            http.HttpContext.Request.Headers.Remove("x-fp");
+        else
+            http.HttpContext.Request.Headers["x-fp"] = syncingClient;
+
+        List<Fileresponse> responses = await ImportSync(provider, ProjectFile(
+            ("F_sections", [Row("sections", "45", new { name = "Offline name" })])), 43);
+
+        Assert.Equal(HttpStatusCode.OK, responses[^1].Status);
+        Assert.Equal("Offline name", db.Sections.AsNoTracking().Single(x => x.Id == 45).Name);
+        JArray report = JArray.Parse(responses[^1].Message);
+        Assert.Equal(reported, report.Any(r => (string?)r["type"] == "section"));
     }
 }
