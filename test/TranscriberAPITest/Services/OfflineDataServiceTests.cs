@@ -1056,8 +1056,7 @@ public partial class OfflineDataServiceTests
         services.AddLogging();
         services.AddHttpContextAccessor();
         services.AddSingleton<ICurrentUserContext, FakeCurrentUserContext>();
-        services.AddDbContext<AppDbContext>(options =>
-        {
+        services.AddDbContext<AppDbContext>(options => {
             options.UseInMemoryDatabase(databaseName);
             if (slugTrigger != null)
                 options.AddInterceptors(slugTrigger);
@@ -1084,8 +1083,7 @@ public partial class OfflineDataServiceTests
         services.AddSingleton<IS3Service, FakeS3Service>();
         services.AddSingleton<ISQSService, FakeSqsService>();
         ServiceProvider provider = services.BuildServiceProvider();
-        if (slugTrigger != null)
-            slugTrigger.Provider = provider;
+        slugTrigger?.Provider = provider;
         return provider;
     }
 

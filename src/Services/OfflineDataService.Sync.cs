@@ -712,7 +712,7 @@ namespace SIL.Transcriber.Services
         }
 
         private async Task SyncUpdateAsync(BaseModel existing, ResourceObject ro, ResourceType rt, IEntityType et,
-            bool archived, DateTime sourceDate, List<string> report, int currentUser)
+            bool archived, DateTime sourceDate, List<string> report)
         {
             //changed on the server since the client last synced: the client's change still wins, but say so
             BaseModel? online = existing.DateUpdated > sourceDate ? (BaseModel)existing.ShallowCopy() : null;
@@ -804,7 +804,7 @@ namespace SIL.Transcriber.Services
                     //deleted on the server: the client's change to it is dropped
                     if (SyncIsArchived(existing))
                         continue;
-                    await SyncUpdateAsync(existing, ro, rt, et, SyncArchivedFlag(ro), sourceDate, report, currentUser);
+                    await SyncUpdateAsync(existing, ro, rt, et, SyncArchivedFlag(ro), sourceDate, report);
                     pending++;
                 }
                 //a server id that isn't there, or a row deleted before it ever reached the server
@@ -831,7 +831,7 @@ namespace SIL.Transcriber.Services
                             same.OfflineId = ro.Id;
                             syncRowsByOfflineId[SyncKey(type, ro.Id)] = same;
                         }
-                        await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report, currentUser);
+                        await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report);
                         pending++;
                         continue;
                     }
