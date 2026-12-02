@@ -2533,8 +2533,9 @@ namespace SIL.Transcriber.Services
                         Logger.LogWarning("Sync import {File}: no plan for the file's project, offline links not resolved", sFile);
                     //its stages start over on each call, so a call with nothing else to do finishes it
                     complete = UpdateOfflineIds(cleanupOnly ? DateTime.MaxValue : dtBail, planId);
+                    //a call that runs out of time comes back here (start stays past the steps) for the sections left
                     if (complete)
-                        await SyncPropagateSectionsAsync(archive);
+                        complete = await SyncPropagateSectionsAsync(archive, dtBail, cleanupOnly);
                 }
 
                 _ = report.RemoveAll(s => s.Length == 0);
