@@ -2432,10 +2432,13 @@ namespace SIL.Transcriber.Services
                 if (project == null && projectid > 0)
                     return ErrorResponse("Project data not present", sFile);
 
-                if (projectid > 0 && project != null && projectid != project.Id)
-                    return NotCurrentProjectResponse(project.Name, sFile);
-                if (project != null && project.Id > 0 && dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
-                    return ProjectDeletedResponse(project.Name, sFile);
+                if (projectid > 0 && project != null)
+                {
+                    if (projectid != project.Id)
+                        return NotCurrentProjectResponse(project.Name, sFile);
+                    if (dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
+                        return ProjectDeletedResponse(project.Name, sFile);
+                }
                 return null;
             }
             catch (Exception ex)
@@ -4464,7 +4467,7 @@ namespace SIL.Transcriber.Services
             if (entry == null)
                 return [];
             using StreamReader reader = new(entry.Open());
-            IList<ResourceObject>? lst = JsonSerializer.Deserialize<Document>(reader.ReadToEnd(), options.SerializerReadOptions)?.Data.ManyValue;
+            IList<ResourceObject>? lst = JsonSerializer.Deserialize<Document>(reader.ReadToEnd(), _options.SerializerReadOptions)?.Data.ManyValue;
             Dictionary<string, string> renderSources = [];
             foreach (ResourceObject ro in lst ?? [])
             {
