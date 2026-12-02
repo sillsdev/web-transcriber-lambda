@@ -1230,4 +1230,60 @@ public partial class OfflineDataServiceTests
         Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
         Assert.Null(db.Mediafiles.AsNoTracking().Single(m => m.OfflineId == "mf-folder").S3Folder);
     }
+
+    //an .itfs whose first file is refused (its project was deleted): the second still finishes, publishing and all,
+    //across as many calls as it takes - and the refusal is reported at the end
+    [Fact]
+    public async Task ImportSync_ItfsBundle_RefusedFileFirst_TheNextStillFinishesItsPublishing()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Projects.Add(new Project { Id = 49, Name = "Deleted project", OrganizationId = 40, GroupId = 41, OwnerId = 1, ProjecttypeId = 1 });
+        db.Sections.Add(new Section { Id = 48, Name = "Second", Sequencenum = 2, Level = 3, PlanId = 44, State = "online", TranscriberId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        db.Projects.Remove(db.Projects.Single(x => x.Id == 49)); //a delete archives it - an added row never starts archived
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        const string propagate = "{\"Public\": \"true\", \"Propagate\": \"true\"}";
+        byte[] deleted = SyncFile(("D_projects", [Row("projects", "49", new { name = "Deleted project" }, new() { ["organization"] = "40" })]));
+        byte[] active = ProjectFile(("F_sections", [
+            Row("sections", "45", new { publishTo = propagate }),
+            Row("sections", "48", new { publishTo = propagate })]));
+        using MemoryStream bundle = new();
+        using (ZipArchive zip = new(bundle, ZipArchiveMode.Create, true))
+            foreach ((string name, byte[] bytes) in new[] { ("deleted.itf", deleted), ("active.itf", active) })
+            {
+                using Stream entry = zip.CreateEntry(name).Open();
+                entry.Write(bytes);
+            }
+        FakeS3Service s3 = (FakeS3Service)provider.GetRequiredService<IS3Service>();
+        await s3.UploadFileAsync(new MemoryStream(bundle.ToArray()), true, "refused.itfs", "imports");
+        List<PublishCheck> checks = [];
+
+        List<Fileresponse> calls = [];
+        int fileIndex = 0, start = 0;
+        do
+        {
+            await using AsyncServiceScope call = provider.CreateAsyncScope();
+            OfflineDataService service = (OfflineDataService)call.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            NoTime(service);
+            RecordPublishing(checks)(service);
+            calls.Add(await service.ImportSyncFileAsync("refused.itfs", fileIndex, start));
+            if (calls[^1].Status != HttpStatusCode.PartialContent)
+                break;
+            string[] next = calls[^1].Startindex.Split('/');
+            fileIndex = int.Parse(next[0]);
+            start = int.Parse(next[1]);
+        } while (calls.Count < 100);
+
+        Assert.Equal(HttpStatusCode.PartialContent, calls[^2].Status); //stopped between the two sections
+        Assert.Equal([45, 48], checks.Select(c => c.Id));
+        Assert.All(db.Sections.AsNoTracking().Where(x => x.Id == 45 || x.Id == 48),
+            x => Assert.Equal(PublishDestinations.Public, x.PublishTo));
+        //done, and the deleted project's file is reported
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, calls[^1].Status);
+        Assert.Contains("deleted.itf", calls[^1].Message);
+        Assert.Contains("Deleted project", calls[^1].Message);
+    }
 }

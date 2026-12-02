@@ -1736,6 +1736,16 @@ namespace SIL.Transcriber.Services
 
             List<string> report = [];
             List<string> errors = [];
+            //a resumed call: the files before this one were done on earlier calls. The ones refused before anything
+            //went in are found again (a cheap check) so the bundle's last response still reports them.
+            for (int ix = 0; ix < fileIndex && ix < archive.Entries.Count; ix++)
+            {
+                ZipArchiveEntry entry = archive.Entries[ix];
+                using ZipArchive zipEntry = new(entry.Open());
+                Fileresponse? rejected = SyncFileRejected(zipEntry, 0, entry.Name);
+                if (rejected != null)
+                    errors.Add(JsonSerializer.Serialize(rejected));
+            }
             string startIndex = "0/0";
             for (int ix = fileIndex; ix < archive.Entries.Count; ix++)
             {
@@ -1752,6 +1762,7 @@ namespace SIL.Transcriber.Services
                 }
                 else
                 {
+                    Logger.LogWarning("Sync import {File}: {Member} not imported - {Status} {Message}", sFile, entry.Name, fr.Status, fr.Message);
                     errors.Add(JsonSerializer.Serialize(fr));
                 }
                 if (fr.Status == HttpStatusCode.PartialContent)
@@ -1762,7 +1773,9 @@ namespace SIL.Transcriber.Services
             }
             _ = report.RemoveAll(s => s.Length == 0);
             _ = errors.RemoveAll(s => s.Length == 0);
-            return errors.Count > 0
+            //unfinished work wins over errors: the client only carries on after partial content, and the errors are
+            //reported once the bundle is done
+            return errors.Count > 0 && startIndex == "0/0"
                 ? ErrorResponse(
                     "{\"errors\": ["
                         + string.Join(",", errors)
@@ -2405,6 +2418,33 @@ namespace SIL.Transcriber.Services
             return id <= 0 ? null : id;
         }
 
+        //what's checked on a sync file's first call, before anything goes in: null when it can be imported
+        private Fileresponse? SyncFileRejected(ZipArchive archive, int projectid, string sFile)
+        {
+            if (CheckSILTranscriber(archive) == null)
+                return ErrorResponse("SILTranscriber not present", sFile);
+            try
+            {
+                Project? project = GetFileProject(archive);
+
+                //a file of changes to a specific project must say which; one of the files in an .itfs may
+                //change only organization-level rows
+                if (project == null && projectid > 0)
+                    return ErrorResponse("Project data not present", sFile);
+
+                if (projectid > 0 && project != null && projectid != project.Id)
+                    return NotCurrentProjectResponse(project.Name, sFile);
+                if (project != null && project.Id > 0 && dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
+                    return ProjectDeletedResponse(project.Name, sFile);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(ex.Message);
+                return ErrorResponse("Invalid ITF File - error finding project -" + ex.Message, sFile);
+            }
+        }
+
         private async Task<Fileresponse> ProcessSyncFileAsync(
             ZipArchive archive,
             int projectid,
@@ -2423,48 +2463,9 @@ namespace SIL.Transcriber.Services
             DateTime sourceDate = getsourceDate ?? DateTime.Now;
             if (start == 0)
             {
-                try
-                {
-                    ZipArchiveEntry? checkEntry = archive.GetEntry("SILTranscriberOffline");
-                    //var exportTime = new StreamReader(checkEntry.Open()).ReadToEnd();
-                }
-                catch
-                {
-                    return ErrorResponse("SILTranscriberOffline not present", sFile);
-                }
-
-                //check project if provided
-                Project? project;
-                try
-                {
-                    project = GetFileProject(archive);
-
-                    //a file of changes to a specific project must say which; one of the files in an .itfs may
-                    //change only organization-level rows
-                    if (project == null && projectid > 0)
-                        return ErrorResponse("Project data not present", sFile);
-
-                    if (projectid > 0 && project != null)
-                    {
-                        if (projectid != project.Id)
-                        {
-                            return NotCurrentProjectResponse(
-                                project.Name,
-                                sFile
-                            );
-                        }
-                    }
-                    if (project != null && project.Id > 0 && dbContext.Projects.Any(p => p.Id == project.Id && p.Archived))
-                        return ProjectDeletedResponse(project.Name, sFile);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine(ex.Message);
-                    return ErrorResponse(
-                        "Invalid ITF File - error finding project -" + ex.Message,
-                        sFile
-                    );
-                }
+                Fileresponse? rejected = SyncFileRejected(archive, projectid, sFile);
+                if (rejected != null)
+                    return rejected;
             }
             try
             {
