@@ -798,6 +798,43 @@ public partial class OfflineDataServiceTests
     public void RecordingLinks_OnlyFaithBridgeOverHttps(string url, bool allowed) =>
         Assert.Equal(allowed, Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && MediafileService.IsAllowedLink(uri));
 
+    //sends its headers, then never the file
+    private sealed class StalledStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task RecordingLink_FileThatNeverFinishes_IsRefusedInTime()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext _) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        MediafileService service = scope.ServiceProvider.GetRequiredService<MediafileService>();
+        service.LinkHandler = new FakeLinkHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StalledStream()) });
+        service.LinkTimeout = TimeSpan.FromMilliseconds(200);
+
+        LinkNotAllowedException e = await Assert.ThrowsAsync<LinkNotAllowedException>(() =>
+            service.FetchS3LinkAsync(Linked("https://faithbridge.multilingualai.com/audio/a.mp3"))).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Contains("too long", e.Reason);
+    }
+
     [Fact]
     public async Task RecordingLink_FromFaithBridge_IsCopiedIntoTheRecordingsFolder()
     {
@@ -884,7 +921,7 @@ public partial class OfflineDataServiceTests
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         List<Fileresponse> calls = await ImportSync(provider, ProjectFile(("H_mediafiles", [
-            Row("mediafiles", "mf-bad", new { originalFile = "http://169.254.169.254/latest/meta-data/", contentType = "audio/mpeg/s3link", versionNumber = 1 },
+            Row("mediafiles", "mf-bad", new { originalFile = "http://169.254.169.254/latest/meta-data/?X-Amz-Signature=SECRET", contentType = "audio/mpeg/s3link", versionNumber = 1 },
                 new() { ["plan"] = "44", ["passage"] = "46" }),
             Row("mediafiles", "mf-ok", new { originalFile = "ok.mp3", s3file = "ok.mp3", contentType = "audio/mpeg", versionNumber = 1 },
                 new() { ["plan"] = "44", ["passage"] = "46" })])), 43);
@@ -892,6 +929,14 @@ public partial class OfflineDataServiceTests
         Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
         Assert.False(db.Mediafiles.Any(m => m.OfflineId == "mf-bad"));
         Assert.True(db.Mediafiles.Any(m => m.OfflineId == "mf-ok"));
+        //the response says which wasn't added, and why - without the link
+        string reports = string.Concat(calls.Select(c => c.Message));
+        JObject rejected = Assert.Single(calls.SelectMany(c => JArray.Parse(c.Message)).OfType<JObject>(), r => r["rejected"] != null);
+        Assert.Equal("mf-bad", (string?)rejected["id"]);
+        Assert.Equal("mediafiles", (string?)rejected["type"]);
+        Assert.Contains("link", (string?)rejected["rejected"]);
+        Assert.DoesNotContain("169.254", reports);
+        Assert.DoesNotContain("SECRET", reports);
     }
 
     //a section given a new title recording, made offline and later in the file, replaces the title it had
@@ -1063,6 +1108,58 @@ public partial class OfflineDataServiceTests
         Assert.EndsWith($"/plan-{m.PlanId}", folder);
         FakeS3Service s3 = (FakeS3Service)provider.GetRequiredService<IS3Service>();
         Assert.Equal(audio, s3.GetFileBytes(folder, m.S3File!));
+    }
+
+    //the real section publish (SectionRepository.CheckPublish): the recording added with the section is queued
+    [Fact]
+    public async Task ImportSync_SectionPropagating_QueuesTheRecordingAddedWithIt()
+    {
+        Environment.SetEnvironmentVariable("SIL_TR_PUBLISH_QUEUE", "https://sqs.example/APMPublishQueue-test.fifo");
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Bibles.Add(new Bible { Id = 90, BibleId = "ENGTST", BibleName = "Test Bible", Iso = "eng" });
+        db.Organizationbibles.Add(new Organizationbible { Id = 91, BibleId = 90, OrganizationId = 40, Ownerorg = true });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        List<Fileresponse> calls = await ImportSync(provider, WithFiles(ProjectFile(
+            ("F_sections", [Row("sections", "45", new { publishTo = "{\"Public\": \"true\", \"Propagate\": \"true\"}" })]),
+            ("G_passages", [Row("passages", "psg-new", new { sequencenum = 3, book = "GEN", reference = "1:3" }, new() { ["section"] = "45" })]),
+            ("H_mediafiles", [Row("mediafiles", "mf-new", new { originalFile = "new.mp3", s3file = "new.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "44", ["passage"] = "psg-new" })])), ("new.mp3", [1, 2, 3])), 43,
+            setup: service => service.CheckSectionPublish = null);
+
+        Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
+        int recording = db.Mediafiles.AsNoTracking().Single(m => m.OfflineId == "mf-new").Id;
+        //(after queueing, Publish saves with ExecuteUpdate, which the in-memory database can't do - so Propagate being
+        //taken out is checked with the other propagation tests, not here)
+        Assert.Contains(((FakeSqsService)provider.GetRequiredService<ISQSService>()).Queued, q => q.GroupId == recording.ToString());
+    }
+
+    //out of time while publishing sections: the next call goes on with the ones left - none is published twice
+    [Fact]
+    public async Task ImportSync_PropagatingSections_OutOfTime_EachIsPublishedOnce()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Sections.Add(new Section { Id = 48, Name = "Second", Sequencenum = 2, Level = 3, PlanId = 44, State = "online", TranscriberId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        List<PublishCheck> checks = [];
+        const string propagate = "{\"Public\": \"true\", \"Propagate\": \"true\"}";
+
+        List<Fileresponse> calls = await ImportSync(provider, ProjectFile(("F_sections", [
+            Row("sections", "45", new { publishTo = propagate }),
+            Row("sections", "48", new { publishTo = propagate })])), 43, maxCalls: 100,
+            setup: service => { NoTime(service); RecordPublishing(checks)(service); });
+
+        Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
+        Assert.Equal(HttpStatusCode.PartialContent, calls[^2].Status); //stopped between the two
+        Assert.Equal([45, 48], checks.Select(c => c.Id));
+        Assert.All(db.Sections.AsNoTracking().Where(x => x.Id == 45 || x.Id == 48),
+            x => Assert.Equal(PublishDestinations.Public, x.PublishTo));
     }
 
     //a category the team already has is used, not added - and a recording later in the file finds it by the client's id,

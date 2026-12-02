@@ -348,25 +348,40 @@ namespace SIL.Transcriber.Services
         private const int MaxLinkRedirects = 5;
         //replaceable so tests can answer the requests
         public HttpMessageHandler? LinkHandler { get; set; }
+        //the whole fetch, the file included - inside the API's 29 seconds, with time left to save it
+        public TimeSpan LinkTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
         public static bool IsAllowedLink(Uri? uri) =>
             uri is { IsAbsoluteUri: true } && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
             && string.IsNullOrEmpty(uri.UserInfo)
             && LinkHosts.Contains(uri.IdnHost, StringComparer.OrdinalIgnoreCase);
 
-        //copies the linked file into S3 - redirects are followed only to allowed hosts, and the size is capped
+        //copies the linked file into S3 - redirects are followed only to allowed hosts, and the size and time are capped
         private async Task<string> LinkToS3(string url, string folder)
+        {
+            using CancellationTokenSource deadline = new(LinkTimeout);
+            try
+            {
+                return await LinkToS3(url, folder, deadline.Token);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                throw new LinkNotAllowedException(url, "it took too long to fetch");
+            }
+        }
+
+        private async Task<string> LinkToS3(string url, string folder, CancellationToken cancel)
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsAllowedLink(uri))
                 throw new LinkNotAllowedException(url, "its host isn't one recordings are fetched from");
             string fileName = Path.GetFileName(uri.LocalPath);
             using HttpClient client = new(LinkHandler ?? new HttpClientHandler { AllowAutoRedirect = false }, LinkHandler == null)
             {
-                Timeout = TimeSpan.FromSeconds(60)
+                Timeout = Timeout.InfiniteTimeSpan //the deadline covers it
             };
             for (int redirects = 0; ; redirects++)
             {
-                using HttpResponseMessage response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+                using HttpResponseMessage response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancel);
                 if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location != null)
                 {
                     Uri next = new(uri, response.Headers.Location);
@@ -378,11 +393,11 @@ namespace SIL.Transcriber.Services
                 _ = response.EnsureSuccessStatusCode();
                 if (response.Content.Headers.ContentLength > MaxLinkBytes)
                     throw new LinkNotAllowedException(url, "the file is too large");
-                using Stream responseStream = await response.Content.ReadAsStreamAsync();
+                using Stream responseStream = await response.Content.ReadAsStreamAsync(cancel);
                 using MemoryStream tempFile = new();
                 byte[] buffer = new byte[81920];
                 int read;
-                while ((read = await responseStream.ReadAsync(buffer)) > 0)
+                while ((read = await responseStream.ReadAsync(buffer, cancel)) > 0)
                 {
                     if (tempFile.Length + read > MaxLinkBytes)
                         throw new LinkNotAllowedException(url, "the file is too large");

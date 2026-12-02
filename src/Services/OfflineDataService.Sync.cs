@@ -164,17 +164,22 @@ namespace SIL.Transcriber.Services
             section.PublishTo?.Contains(PublishDestinations.Keys.Propagate) ?? false;
 
         //once the whole file is in (rows, links, offline ids): the publishing of the file's sections that propagate
-        //to their recordings, as saving them online does - now that their new passages and recordings are there
-        private async Task SyncPropagateSectionsAsync(ZipArchive archive)
+        //to their recordings, as saving them online does - now that their new passages and recordings are there.
+        //Each section is saved as it's done (Propagate taken out), so a call that runs out of time leaves only the
+        //rest marked. Returns false when there wasn't time for them all - a call with nothing else to do does one.
+        private async Task<bool> SyncPropagateSectionsAsync(ZipArchive archive, DateTime dtBail, bool nothingElseDone)
         {
             ZipArchiveEntry? entry = SyncDataEntries(archive).FirstOrDefault(e => SyncTableName(e) == Tables.Sections);
             if (entry == null)
-                return;
-            bool resave = false;
+                return true;
+            bool first = nothingElseDone;
             foreach (ResourceObject ro in SyncReadRows(entry))
             {
                 if (SyncFindExisting(typeof(Section), ro) is not Section { Archived: false } section || !SyncPropagates(section))
                     continue;
+                if (!first && DateTime.Now > dtBail)
+                    return false;
+                first = false;
                 try
                 {
                     //what it was before isn't known on a resumed import - none, so the change is seen, as at the first save
@@ -185,7 +190,7 @@ namespace SIL.Transcriber.Services
                     if (section.PublishTo != publishTo) //Propagate is taken out once it's done
                     {
                         section.DateUpdated = DateTime.UtcNow;
-                        resave = true;
+                        await SyncSaveChangesAsync();
                     }
                 }
                 catch (Exception ex)
@@ -193,9 +198,13 @@ namespace SIL.Transcriber.Services
                     Logger.LogError(ex, "Sync import: publishing section {Id} failed", section.Id);
                 }
             }
-            if (resave)
-                await SyncSaveChangesAsync();
+            return true;
         }
+
+        //a report entry for a new row that couldn't be added: {type, id (the client's), rejected (why)} - the
+        //changes report's other entries are {type, online, imported}. The reason never holds a link (signed urls).
+        private static string SyncRejectedReport(ResourceType rt, string? id, string reason) =>
+            JsonSerializer.Serialize(new { type = rt.PublicName, id, rejected = reason });
 
         private Task<bool> SyncCheckSectionPublish(Section section, Section before) =>
             CheckSectionPublish != null ? CheckSectionPublish(section, before) : SectionRepository.CheckPublish(section, before);
@@ -518,9 +527,9 @@ namespace SIL.Transcriber.Services
             }
         }
 
-        //What creating the row online does first (defaults, a recording's file). Returns false when the row can't be
-        //added and is skipped (a recording with no plan).
-        private async Task<bool> SyncBeforeCreateAsync(BaseModel row, ZipArchive archive)
+        //What creating the row online does first (defaults, a recording's file). Returns why the row can't be added
+        //and is skipped (ex. a recording with no plan), or null.
+        private async Task<string?> SyncBeforeCreateAsync(BaseModel row, ZipArchive archive)
         {
             switch (row)
             {
@@ -529,7 +538,7 @@ namespace SIL.Transcriber.Services
                     break;
                 case Mediafile m:
                     if (m.PlanId <= 0)
-                        return false; //every recording belongs to a plan - its folder comes from it
+                        return "its plan wasn't found"; //every recording belongs to a plan - its folder comes from it
                     //the file, as online: none for text, or for a resource's recording (it shares the resource's
                     //file); fetched for a link; else it's in the sync file under its own name (online the client
                     //uploads it to a new name)
@@ -542,8 +551,10 @@ namespace SIL.Transcriber.Services
                     catch (LinkNotAllowedException e)
                     {
                         //online the create is refused; here the rest of the file still goes in
-                        Logger.LogWarning("Sync import: recording {Id} not added - {Reason}: {Url}", m.OfflineId, e.Reason, e.Url);
-                        return false;
+                        //only the host - the rest of a signed url grants access to the file
+                        string host = Uri.TryCreate(e.Url, UriKind.Absolute, out Uri? link) ? link.Host : "(not a url)";
+                        Logger.LogWarning("Sync import: recording {Id} not added - {Reason} (host {Host})", m.OfflineId, e.Reason, host);
+                        return $"its link can't be fetched: {e.Reason}";
                     }
                     if (needsFile)
                     {
@@ -556,7 +567,7 @@ namespace SIL.Transcriber.Services
                     MediafileDefinition.ApplyCreateRules(dbContext, m, m.Passage?.Id ?? m.PassageId);
                     break;
             }
-            return true;
+            return null;
         }
 
         private void SyncAfterUpdate(BaseModel row, List<string> changed, BaseModel? before = null)
@@ -829,6 +840,7 @@ namespace SIL.Transcriber.Services
                     if (missing != null)
                     {
                         Logger.LogWarning("Sync import: {Table} {Id} not added - its {Field} wasn't found", table, ro.Id, missing);
+                        report.Add(SyncRejectedReport(rt, ro.Id, $"its {missing} wasn't found"));
                         continue;
                     }
                     row.OfflineId = ro.Id;
@@ -836,9 +848,11 @@ namespace SIL.Transcriber.Services
                     row.DateUpdated = DateTime.UtcNow;
                     if (row.LastModifiedBy == null && currentUser > 0)
                         row.LastModifiedBy = currentUser;
-                    if (!await SyncBeforeCreateAsync(row, archive))
+                    string? rejected = await SyncBeforeCreateAsync(row, archive);
+                    if (rejected != null)
                     {
-                        Logger.LogWarning("Sync import: {Table} {Id} not added", table, ro.Id);
+                        Logger.LogWarning("Sync import: {Table} {Id} not added - {Reason}", table, ro.Id, rejected);
+                        report.Add(SyncRejectedReport(rt, ro.Id, rejected));
                         continue;
                     }
                     if (row is Invitation invite)
