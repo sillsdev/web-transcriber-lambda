@@ -2378,11 +2378,11 @@ public class OfflineDataServiceTests
         return provider;
     }
 
-    private static async Task<ChapterAudioResult> QueueChapter(ServiceProvider provider, Func<Task<string>> onSend)
+    private static async Task<ChapterAudioResult> QueueChapter(ServiceProvider provider, Func<Task<string>> onSend, bool sectionHeaders = false)
     {
         await using AsyncServiceScope scope = provider.CreateAsyncScope();
         ((FakeSqsService)scope.ServiceProvider.GetRequiredService<ISQSService>()).OnSend = onSend;
-        return await scope.ServiceProvider.GetRequiredService<MediafileRepository>().QueueChapterAudio(3202, "GEN", 2, false);
+        return await scope.ServiceProvider.GetRequiredService<MediafileRepository>().QueueChapterAudio(3202, "GEN", 2, false, sectionHeaders);
     }
 
     private static List<Mediafile> Chapters(ServiceProvider provider)
@@ -2597,6 +2597,149 @@ public class OfflineDataServiceTests
         JArray passages = (JArray)SentChapterJob(provider, out _, out _)["timing"]!["passages"]!;
         Assert.Equal(JTokenType.Null, passages[1]["regions"]!.Type);
         Assert.Equal("2:4-6", (string?)passages[1]["label"]);
+    }
+
+    // ---- section headers: each section's title recording, stitched in before its first passage ----
+    // Section 3203 ("Copy Resource Section", sequence 1) holds passage 3801 (GEN 2:1-3, recording gen2.wav).
+
+    private const string PlanFolder = "copy-resource-organization/copy-resource-source-plan";
+
+    private static async Task SeedChapter(ServiceProvider provider, Action<AppDbContext> seed)
+    {
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
+        AppDbContext db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.Mediafiles.Single(m => m.Id == 3802).Transcription = "God made the heavens.";
+        seed(db);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    // a title recording for the section
+    private static void AddSectionTitle(AppDbContext db, int sectionId, int mediaId, string s3File, string? transcription)
+    {
+        db.Mediafiles.Add(new Mediafile { Id = mediaId, PlanId = 3202, ContentType = "audio/wav", OriginalFile = s3File, S3File = s3File, Transcription = transcription });
+        db.Sections.Single(s => s.Id == sectionId).TitleMediafileId = mediaId;
+    }
+
+    private static Mediafile ChapterRow(ServiceProvider provider, int id)
+    {
+        using IServiceScope scope = provider.CreateScope();
+        return scope.ServiceProvider.GetRequiredService<AppDbContext>().Mediafiles.Single(m => m.Id == id);
+    }
+
+    private static List<string?> TimingLabels(JObject job) => [.. ((JArray)job["timing"]!["passages"]!).Select(p => (string?)p["label"])];
+
+    [Fact]
+    public async Task QueueChapterAudio_SectionHeaders_StitchesTheHeaderBeforeTheSectionsFirstPassage()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await SeedChapter(provider, db => AddSectionTitle(db, 3203, 3901, "title-s1.wav", "The Creation"));
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"), sectionHeaders: true);
+        JObject job = SentChapterJob(provider, out _, out _);
+
+        Assert.Equal([$"{PlanFolder}/title-s1.wav", $"{PlanFolder}/gen2.wav"], job["inputKeys"]!.Values<string>());
+        // the header's timing: one region labeled with the section number, for the whole recording
+        JArray passages = (JArray)job["timing"]!["passages"]!;
+        Assert.Equal(JTokenType.Null, passages[0]["regions"]!.Type);
+        Assert.Equal(["s1", "2:1-3"], TimingLabels(job));
+        Assert.Equal(2, result.IncludedCount);
+        Assert.Equal(1, result.SectionHeaderCount);
+        Assert.Empty(result.Missing);
+        // the transcription: a \s line for the header, in audio order
+        Assert.Equal("\\s The Creation\nGod made the heavens.", ChapterRow(provider, result.Mediafile.Id).Transcription);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_WithoutSectionHeaders_LeavesThemOut()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await SeedChapter(provider, db => AddSectionTitle(db, 3203, 3901, "title-s1.wav", "The Creation"));
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"));
+        JObject job = SentChapterJob(provider, out _, out _);
+
+        Assert.Equal([$"{PlanFolder}/gen2.wav"], job["inputKeys"]!.Values<string>());
+        Assert.Equal(["2:1-3"], TimingLabels(job));
+        Assert.Equal(0, result.SectionHeaderCount);
+        Assert.Equal("God made the heavens.", ChapterRow(provider, result.Mediafile.Id).Transcription);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_HeaderWithoutATranscription_UsesTheSectionName()
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await SeedChapter(provider, db => AddSectionTitle(db, 3203, 3901, "title-s1.wav", null));
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"), sectionHeaders: true);
+        Assert.Equal("\\s Copy Resource Section\nGod made the heavens.", ChapterRow(provider, result.Mediafile.Id).Transcription);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_SectionFromAnEarlierChapter_DoesNotRepeatItsHeader()
+    {
+        // section 3820 starts in chapter 1 (GEN 1:30-31) and continues into chapter 2 (GEN 2:4-6):
+        // its header belongs to chapter 1, so chapter 2 only gets section 3203's
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await SeedChapter(provider, db =>
+        {
+            AddSectionTitle(db, 3203, 3901, "title-s1.wav", "The Creation");
+            db.Sections.Add(new Section { Id = 3820, Name = "Continued", PlanId = 3202, Sequencenum = 2, Level = 1, State = "assigned", PublishTo = "{}" });
+            db.Passages.AddRange(
+                new Passage { Id = 3821, Title = "GEN 1b", Book = "GEN", Reference = "1:30-31", StartChapter = 1, EndChapter = 1, StartVerse = 30, EndVerse = 31, State = "approved", Sequencenum = 1, SectionId = 3820 },
+                new Passage { Id = 3822, Title = "GEN 2b", Book = "GEN", Reference = "2:4-6", StartChapter = 2, EndChapter = 2, StartVerse = 4, EndVerse = 6, State = "approved", Sequencenum = 2, SectionId = 3820 });
+            db.Mediafiles.Add(new Mediafile { Id = 3823, PlanId = 3202, PassageId = 3822, VersionNumber = 1, ReadyToShare = true, ContentType = "audio/wav", OriginalFile = "gen2b.wav", S3File = "gen2b.wav" });
+            db.SaveChanges();
+            AddSectionTitle(db, 3820, 3902, "title-s2.wav", "Continued");
+        });
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"), sectionHeaders: true);
+        JObject job = SentChapterJob(provider, out _, out _);
+
+        Assert.Equal([$"{PlanFolder}/title-s1.wav", $"{PlanFolder}/gen2.wav", $"{PlanFolder}/gen2b.wav"], job["inputKeys"]!.Values<string>());
+        Assert.Equal(["s1", "2:1-3", "2:4-6"], TimingLabels(job));
+        Assert.Equal(1, result.SectionHeaderCount);
+    }
+
+    [Theory]
+    [InlineData(false)] // the section has no title recording
+    [InlineData(true)]  // its title recording is archived
+    public async Task QueueChapterAudio_SectionWithoutAUsableHeader_IsSkippedNotMissing(bool archivedTitle)
+    {
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        if (archivedTitle)
+        {
+            await SeedChapter(provider, db => AddSectionTitle(db, 3203, 3901, "title-s1.wav", "The Creation"));
+            await SeedChapter(provider, db => db.Mediafiles.Single(m => m.Id == 3901).Archived = true);
+        }
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"), sectionHeaders: true);
+        JObject job = SentChapterJob(provider, out _, out _);
+
+        Assert.Equal([$"{PlanFolder}/gen2.wav"], job["inputKeys"]!.Values<string>());
+        Assert.Equal(0, result.SectionHeaderCount);
+        Assert.Empty(result.Missing); // headers are optional
+        Assert.True(result.Mediafile.ReadyToShare);
+    }
+
+    [Fact]
+    public async Task QueueChapterAudio_ChapterNumberInTheSection_ComesBeforeTheHeader()
+    {
+        // "Chapter 2" is the section's first recording, then the heading, then the verses
+        await using ServiceProvider provider = await ChapterAudioProvider();
+        await SeedChapter(provider, db =>
+        {
+            AddSectionTitle(db, 3203, 3901, "title-s1.wav", "The Creation");
+            db.Passagetypes.Add(new Passagetype { Id = 2, Abbrev = "CHNUM", USFM = "cn", Title = "Chapter Number" });
+            db.Passages.Add(new Passage { Id = 3831, Title = "Chapter 2", Book = "GEN", Reference = "CHNUM 2", State = "approved", Sequencenum = 2, SectionId = 3203, PassagetypeId = 2 });
+            db.Mediafiles.Add(new Mediafile { Id = 3832, PlanId = 3202, PassageId = 3831, VersionNumber = 1, ReadyToShare = true, ContentType = "audio/wav", OriginalFile = "chnum2.wav", S3File = "chnum2.wav", Transcription = "Chapter 2" });
+        });
+
+        ChapterAudioResult result = await QueueChapter(provider, () => Task.FromResult("message-id"), sectionHeaders: true);
+        JObject job = SentChapterJob(provider, out _, out _);
+
+        Assert.Equal([$"{PlanFolder}/chnum2.wav", $"{PlanFolder}/title-s1.wav", $"{PlanFolder}/gen2.wav"], job["inputKeys"]!.Values<string>());
+        Assert.Equal([null, "s1", "2:1-3"], TimingLabels(job)); // chapter-number audio gets no region
+        Assert.Equal("Chapter 2\n\\s The Creation\nGod made the heavens.", ChapterRow(provider, result.Mediafile.Id).Transcription);
     }
 
     private sealed class FakeS3Service : IS3Service
