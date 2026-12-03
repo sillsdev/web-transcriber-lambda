@@ -9,7 +9,7 @@ public class HelloAOController(HelloAOService service) : ControllerBase
 {
     private readonly HelloAOService _service = service;
 
-    [Authorize(Policy = "LocalOrAuthenticated")]
+    [AllowAnonymous]
     [HttpGet("{bibleId}/{book}/{chapter}")]
     public async Task<IActionResult> GetChapter(
         [FromRoute] string bibleId,
