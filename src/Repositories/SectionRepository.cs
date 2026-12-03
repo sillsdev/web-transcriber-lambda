@@ -134,13 +134,13 @@ namespace SIL.Transcriber.Repositories
 
         private async Task PublishPassages(int sectionid, string publishTo)
         {
-            bool publish = PublishToAkuo(publishTo) || PublishAsSharedResource(publishTo);
+            bool publish = PublishDestinations.ToAkuo(publishTo) || PublishDestinations.AsSharedResource(publishTo);
 
             if (!publish)
             {
                 // Unpublishing for whole section: update all mediafiles for all passages in this section in one DB operation.
                 JObject pt = JObject.Parse(publishTo);
-                pt.Add("PublishPassage", false);
+                pt.Add(PublishDestinations.Keys.PublishPassage, false);
                 string newPublishTo = pt.ToString();
 
                 // Join mediafiles to passages in this section and update in a single DB operation.
@@ -220,7 +220,7 @@ namespace SIL.Transcriber.Repositories
             }
             if (section.PublishTo == resourceFromDatabase.PublishTo)
                 return false;
-            if (PublishToAkuo(section.PublishTo))
+            if (PublishDestinations.ToAkuo(section.PublishTo))
             {
                 //find the book and altbook and make sure the titles are published -- may not have had the bible set before
                 //maybe they're in another plan...but not handling that for now
@@ -231,12 +231,12 @@ namespace SIL.Transcriber.Repositories
                     await PublishTitle(booksection, booksection);
                 }
             }
-            if (section.PublishTo?.Contains("Propagate") ?? false)
+            if (section.PublishTo?.Contains(PublishDestinations.Keys.Propagate) ?? false)
             {
                 HttpContext?.SetFP("publish");
-                await PublishPassages(section.Id, section.PublishTo ?? "{}");
-                JObject obj = JObject.Parse(section.PublishTo ?? "{}");
-                obj.Remove("Propagate");
+                await PublishPassages(section.Id, section.PublishTo ?? PublishDestinations.None);
+                JObject obj = JObject.Parse(section.PublishTo ?? PublishDestinations.None);
+                obj.Remove(PublishDestinations.Keys.Propagate);
                 section.PublishTo = obj.ToString();
                 return true;
             }

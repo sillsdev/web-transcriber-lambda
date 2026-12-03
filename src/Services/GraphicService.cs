@@ -39,7 +39,10 @@ namespace SIL.Transcriber.Services
         private readonly IS3Service S3service = s3service;
         readonly private HttpContext? HttpContext = httpContextAccessor.HttpContext;
 
-        private async Task<string> SaveImages(JObject info)
+        private Task<string> SaveImages(JObject info) => SaveImages(S3service, info);
+
+        //uploads each image sent inline (base64) to the public graphics folder and puts its url in its place
+        public static async Task<string> SaveImages(IS3Service S3service, JObject info)
         {
             string[] sizes = ["512", "1024"];
             foreach (string size in sizes)
@@ -66,6 +69,12 @@ namespace SIL.Transcriber.Services
             return info.ToString();
         }
 
+        //an org has one graphic per resource - online, and from a sync file
+        public static System.Linq.Expressions.Expression<Func<Graphic, bool>> Same(int orgId, Graphic entity) =>
+            g => g.OrganizationId == orgId &&
+                            g.ResourceId == entity.ResourceId &&
+                            g.ResourceType == entity.ResourceType;
+
         public override async Task<Graphic?> CreateAsync(
                             Graphic entity,
                             CancellationToken cancellationToken)
@@ -74,9 +83,7 @@ namespace SIL.Transcriber.Services
             {
                 Graphic? newEntity = Repo.Get()
                 .Include(g => g.Organization)
-                .Where(g => g.OrganizationId == entity.Organization.Id &&
-                            g.ResourceId == entity.ResourceId &&
-                            g.ResourceType == entity.ResourceType)
+                .Where(Same(entity.Organization.Id, entity))
                 .FirstOrDefault();
 
                 if (newEntity != null)

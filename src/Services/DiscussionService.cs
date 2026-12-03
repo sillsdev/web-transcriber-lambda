@@ -33,13 +33,16 @@ namespace SIL.Transcriber.Services
     {
         private readonly CurrentUserRepository CurrentUserRepository = currentUserRepository;
 
+        //a new discussion is the current user's unless it says otherwise - online, and from a sync file
+        public static void ApplyCreateRules(Discussion resource, User? currentUser) =>
+            resource.CreatorUserId ??= currentUser?.Id;
+
         public override async Task<Discussion?> CreateAsync(
                                     Discussion resource,
                                     CancellationToken cancellationToken
                                 )
         {
-
-            resource.CreatorUserId ??= CurrentUserRepository.GetCurrentUser()?.Id;
+            ApplyCreateRules(resource, CurrentUserRepository.GetCurrentUser());
             return await base.CreateAsync(resource, cancellationToken);
         }
     }

@@ -244,7 +244,7 @@ namespace SIL.Transcriber.Repositories
             }
             if (resourceFromRequest.ReadyToShare && resourceFromDatabase.PublishTo != resourceFromRequest.PublishTo)
             {
-                await Publish(resourceFromRequest, resourceFromRequest.PublishTo ?? "{}");
+                await Publish(resourceFromRequest, resourceFromRequest.PublishTo ?? PublishDestinations.None);
             }
             await base.UpdateAsync(resourceFromRequest, resourceFromDatabase, cancellationToken);
         }
@@ -386,15 +386,15 @@ namespace SIL.Transcriber.Repositories
         // Region label for a passage with no verse timings, in Mark Verses style: "1:1", "1:1-5" or "1:28-2:3".
         private static string VerseRangeLabel(Passage p)
         {
+#pragma warning disable IDE0046 // Convert to conditional expression
             if (p.StartChapter != p.EndChapter && p.EndChapter != null)
                 return $"{p.StartChapter}:{p.StartVerse}-{p.EndChapter}:{p.EndVerse}";
+#pragma warning restore IDE0046 // Convert to conditional expression
             return p.StartVerse == p.EndVerse || p.EndVerse == null
                 ? $"{p.StartChapter}:{p.StartVerse}"
                 : $"{p.StartChapter}:{p.StartVerse}-{p.EndVerse}";
         }
 
-        private static bool PublishesToAkuo(string? publishTo) =>
-            publishTo != null && (publishTo.Contains("Public") || publishTo.Contains("Beta") || publishTo.Contains("OBTHelps"));
 
         // Chapter-number rows store their chapter in the reference: "CHNUM|12" (sheet) or "CHNUM 12" (PTF / online save).
         private static int? ChnumChapter(Passage p)
@@ -502,8 +502,8 @@ namespace SIL.Transcriber.Repositories
                 Languagebcp47 = scriptureMedia[0].Languagebcp47,
                 PerformedBy = performers.Count == 1 ? performers[0] : null,
                 ReadyToShare = missing.Count == 0,
-                PublishTo = !publish ? "{}"
-                    : scriptureMedia.Select(m => m.PublishTo).FirstOrDefault(PublishesToAkuo) ?? "{\"Public\": \"true\"}",
+                PublishTo = !publish ? PublishDestinations.None
+                    : scriptureMedia.Select(m => m.PublishTo).FirstOrDefault(PublishDestinations.ToAkuo) ?? PublishDestinations.Public,
                 PublishedAs = publishKey,
                 LastModifiedOrigin = "chapter",
             };
@@ -567,7 +567,7 @@ namespace SIL.Transcriber.Repositories
                 // Remove archives it; clearing its storage key marks it as never built, so the next build may reuse
                 // the version (and key) - nothing was written there.
                 chapterMedia.ReadyToShare = false;
-                chapterMedia.PublishTo = "{}";
+                chapterMedia.PublishTo = PublishDestinations.None;
                 chapterMedia.PublishedAs = null;
                 chapterMedia.S3File = null;
                 dbContext.Mediafiles.Remove(chapterMedia);
@@ -694,7 +694,7 @@ namespace SIL.Transcriber.Repositories
         }
         public async Task<Mediafile> Publish(Mediafile m, string publishTo, Bible? bible = null, Sharedresource? sr = null)
         {
-            if (publishTo == "{}")
+            if (publishTo == PublishDestinations.None)
                 return m;
             HttpContext?.SetFP("publish");
             Passage? passage = dbContext.PassagesData.SingleOrDefault(p => p.Id == (m.PassageId ?? 0));
@@ -702,7 +702,7 @@ namespace SIL.Transcriber.Repositories
             bible ??= PlanRepository.Bible(plan) ?? throw new Exception("no bible");
             sr ??= passage != null ? GetSharedResource(passage) : null;
             if (sr == null && passage != null &&
-                ((passage.Passagetype?.IsNote() ?? false) || (passage.Passagetype is null && PublishAsSharedResource(publishTo))))
+                ((passage.Passagetype?.IsNote() ?? false) || (passage.Passagetype is null && PublishDestinations.AsSharedResource(publishTo))))
                 sr = CreateSharedResource(m, passage, plan);
 
             QueuePublish(m, publishTo, passage, bible, sr, plan);
@@ -725,7 +725,7 @@ namespace SIL.Transcriber.Repositories
         }
         public async Task<Mediafile?> PublishTitle(int id, Bible? bible = null, Sharedresource? sr = null)
         {
-            return await Publish(id, "{\"Public\": \"true\"}", bible, sr);
+            return await Publish(id, PublishDestinations.Public, bible, sr);
         }
         public async Task<Mediafile?> Publish(int id, string publishTo, Bible? bible = null, Sharedresource? sr = null)
         {
