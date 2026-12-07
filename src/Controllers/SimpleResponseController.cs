@@ -1,16 +1,17 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using SIL.Transcriber.Repositories;
+using SIL.Transcriber.Services;
 
 namespace SIL.Transcriber.Controllers;
 
 [ApiController]
 [AllowAnonymous]
 [Route("api/[controller]")]
-public class SimpleResponseController(MediafileRepository mediafileRepository) : ControllerBase
+public class SimpleResponseController(MediafileService mediafileService) : ControllerBase
 {
     [HttpGet("baddurations")]
-    public IActionResult GetBadDurations() => Ok(mediafileRepository.GetFixDuration());
+    public IActionResult GetBadDurations() => Ok(mediafileService.GetFixDuration());
+
 
     [HttpGet]
     public IActionResult GetAll() => Forbid();

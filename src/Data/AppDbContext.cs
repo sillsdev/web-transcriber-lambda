@@ -555,6 +555,11 @@ namespace SIL.Transcriber.Data
                 .Include(x => x.SourceMedia)
                 .Include(x => x.RenderSourceMedia)
                 .Include(x => x.RecordedbyUser);
+        public IQueryable<Mediareplacement> MediareplacementsData =>
+            Mediareplacements
+                .Include(x => x.Passage)
+                .Include(x => x.ReplacementMediafile)
+                .Include(x => x.OutputMediafile);
 
         public IQueryable<Organizationbible> OrganizationbiblesData =>
             Organizationbibles

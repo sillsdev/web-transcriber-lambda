@@ -79,7 +79,7 @@ namespace SIL.Transcriber.Services
             //IQueryable (not IEnumerable) so the filter runs in sql - as IEnumerable it read the whole mediafiles table
             IQueryable<Mediafile> files = MyRepository.Get(); //bypass user check
             Mediafile? mf = files.FirstOrDefault(p => p.S3File == s3File && p.PlanId == plan && !p.Archived);
-            mf?.AudioUrl = S3service.SignedUrlForGet(mf.S3File ?? "", DirectoryName(mf), mf.ContentType ?? "").Message;
+            mf?.AudioUrl = GetSignedGetUrl(mf);
             return mf;
 
         }
@@ -121,7 +121,7 @@ namespace SIL.Transcriber.Services
             return entity.S3Folder?.TrimEnd('/') ?? PlanRepository.DirectoryName(entity.Plan?.Id ?? entity.PlanId);
         }
 
-        public string? GetPutUrl(Mediafile mf)
+        public string? GetSignedPutUrl(Mediafile mf)
         {
             if (mf.S3File != null)
             {
@@ -133,6 +133,29 @@ namespace SIL.Transcriber.Services
                 return response.Message;
             }
             return null;
+        }
+        public string? GetSignedGetUrl(Mediafile mf)
+        {
+            if (mf.S3File != null)
+            {
+                S3Response response = S3service.SignedUrlForGet(
+                    mf.S3File,
+                    DirectoryName(mf),
+                    mf.ContentType ?? ""
+                );
+                return response.Message;
+            }
+            return null;
+        }
+        public IEnumerable<SimpleResponse> GetFixDuration()
+        {
+            return MyRepository.GetFixDuration()
+                                           .ToList()
+                                           .Select(m => new SimpleResponse
+                                           {
+                                               Id = m.Id,
+                                               Message = GetSignedGetUrl(m) ?? ""
+                                           });
         }
 
         public async Task<string> GetNewFileNameAsync(Mediafile mf, string suffix = "")
@@ -158,15 +181,11 @@ namespace SIL.Transcriber.Services
             {
                 Mediafile? res = MyRepository.GetLatestShared((int)mf.ResourcePassageId);
                 if (res != null && res.S3File != null)
-                    mf.AudioUrl = S3service
-                        .SignedUrlForGet(res.S3File, DirectoryName(res), res.ContentType ?? "")
-                        .Message;
+                    mf.AudioUrl = GetSignedGetUrl(res);
             }
             else
             {
-                mf.AudioUrl = S3service
-                    .SignedUrlForGet(mf.S3File ?? "", DirectoryName(mf), mf.ContentType ?? "")
-                    .Message;
+                mf.AudioUrl = GetSignedGetUrl(mf);
             }
             //_ = await UpdateAsync(id, mf, new CancellationToken());
             return mf;
@@ -380,7 +399,7 @@ namespace SIL.Transcriber.Services
                 {
                     resource.S3File = GetNewFileNameAsync(resource).Result;
                 }
-                resource.AudioUrl = GetPutUrl(resource);
+                resource.AudioUrl = GetSignedPutUrl(resource);
             }
             Mediafile? created = await base.CreateAsync(resource, cancellationToken);
             //overlapping retries can both miss the check above and both insert.
@@ -422,7 +441,7 @@ namespace SIL.Transcriber.Services
         private Mediafile WithFreshAudioUrl(Mediafile mf)
         {
             if (!mf.ContentType?.StartsWith("text") ?? true)
-                mf.AudioUrl = GetPutUrl(mf);
+                mf.AudioUrl = GetSignedPutUrl(mf);
             return mf;
         }
         #region AI

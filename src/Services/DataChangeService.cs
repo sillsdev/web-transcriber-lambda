@@ -37,6 +37,7 @@ namespace SIL.Transcriber.Services
         IntellectualPropertyService intellectualPropertyService,
         InvitationService invitationService,
         MediafileService mediafileService,
+        MediareplacementService mediareplacementService,
         OrganizationBibleService orgBibleService,
         OrganizationMembershipService omService,
         OrganizationSchemeService schemeService,
@@ -84,6 +85,7 @@ namespace SIL.Transcriber.Services
         private readonly IntellectualPropertyService IntellectualPropertyService = intellectualPropertyService;
         private readonly InvitationService InvitationService = invitationService;
         private readonly MediafileService MediafileService = mediafileService;
+        private readonly MediareplacementService MediareplacementService = mediareplacementService;
         private readonly PassagetypeService PassagetypeService = passagetypeService;
         private readonly OrganizationBibleService OrgBibleService = orgBibleService;
         private readonly OrganizationMembershipService OrgMemService = omService;
@@ -306,6 +308,10 @@ namespace SIL.Transcriber.Services
                     if (startId == -1)
                         BuildList(MediafileService.GetDeletedSince(dbContext.Mediafiles, currentUser, origin, dtSince, project, 0), Tables.Mediafiles, deleted, false);
                     break;
+                case "mediareplacement":
+                    startId = BuildList(MediareplacementService.GetChanges(dbContext.Mediareplacements, currentUser, origin, dtSince, project, startId), Tables.Mediareplacements, changes);
+                    BuildList(MediareplacementService.GetDeletedSince(dbContext.Mediareplacements, currentUser, origin, dtSince, project, 0), Tables.Mediareplacements, deleted, false);
+                    break;
                 case "organization":
                     startId = BuildList(OrganizationService.GetChanges(dbContext.Organizations, currentUser, origin, dtSince, project, startId), Tables.Organizations, changes);
                     BuildList(OrganizationService.GetDeletedSince(dbContext.Organizations, currentUser, origin, dtSince, project, 0), Tables.Organizations, deleted, false);
@@ -431,7 +437,7 @@ namespace SIL.Transcriber.Services
                 tables =
                 [
                     .. tables,
-                    .. new string[] { "artifactcategory", "artifactttype",
+                    .. new string[] { "artifactcategory", "artifacttype",
                         "discussion", "comment", "orgworkflowstep","sectionresource", "sectionresourceuser",
                     "workflowstep", "intellectualproperty"},
                 ];
@@ -448,6 +454,8 @@ namespace SIL.Transcriber.Services
                 tables = [.. tables, .. new string[] { "bible", "organizationbible" }];
             if (dbVersion > 9)
                 tables = [.. tables, .. new string[] { "organizationscheme", "organizationschemestep" }];
+            if (dbVersion > 10)
+                tables = [.. tables, .. new string[] { "mediareplacement" }];
             //Logger.LogCritical("GetChanges {start} {dtSince} {project}", start, dtSince, project);
             //give myself 20 seconds to get as much as I can...
             DateTime dtBail = DateTime.Now.AddSeconds(20);

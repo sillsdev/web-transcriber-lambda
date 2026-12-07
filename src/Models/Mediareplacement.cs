@@ -4,8 +4,8 @@ namespace SIL.Transcriber.Models
 {
     public partial class Mediareplacement : BaseModel, IArchive
     {
-        [Attr(PublicName = "plan-id")]
-        public int PlanId { get; set; }
+        [Attr(PublicName = "passage-id")]
+        public int PassageId { get; set; }
 
         [HasOne(PublicName = "passage")]
         required public Passage Passage { get; set; }
@@ -23,10 +23,10 @@ namespace SIL.Transcriber.Models
         public double? SelectionEnd { get; set; }
 
         [Attr(PublicName = "output-mediafile-id")]
-        public int OutputMediafileId { get; set; }
+        public int? OutputMediafileId { get; set; }
 
         [HasOne(PublicName = "output-mediafile")]
-        required public Mediafile OutputMediafile { get; set; }
+        public Mediafile? OutputMediafile { get; set; }
 
         public bool Archived { get; set; }
     }
