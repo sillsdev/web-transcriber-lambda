@@ -1,9 +1,12 @@
 using JsonApiDotNetCore.Configuration;
 using JsonApiDotNetCore.Queries;
+using JsonApiDotNetCore.Queries.Expressions;
+using JsonApiDotNetCore.Resources.Annotations;
 using JsonApiDotNetCore.Resources;
 using Microsoft.EntityFrameworkCore;
 using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
+using SIL.Transcriber.Utility.Extensions.JSONAPI;
 
 namespace SIL.Transcriber.Repositories
 {
@@ -73,6 +76,34 @@ namespace SIL.Transcriber.Repositories
         }
 
         #region Overrides
+        protected override IQueryable<User> ApplyQueryLayer(QueryLayer layer)
+        {
+            //a duplicate (same email) logging in looks itself up by its own auth0 id:
+            //that comparison means the user it was merged into, which is the user the api acts as.
+            //Only that comparison changes - the rest of the filter (not, or, other users) keeps its meaning.
+            User? currentUser = CurrentUser;
+            if (currentUser != null && layer.Filter != null)
+                layer.Filter = (FilterExpression)new LoginToCurrentUser(
+                    layer.ResourceType.GetAttributeByPublicName(FilterConstants.AUTH0ID),
+                    layer.ResourceType.GetAttributeByPublicName(FilterConstants.ID),
+                    CurrentUserRepository.LoginAuth0Id, currentUser.Id).Visit(layer.Filter, null)!;
+            return base.ApplyQueryLayer(layer);
+        }
+
+        private sealed class LoginToCurrentUser(AttrAttribute auth0Id, AttrAttribute id, string login, int userId)
+            : QueryExpressionRewriter<object?>
+        {
+            public override QueryExpression? VisitComparison(ComparisonExpression expression, object? argument)
+            {
+                return expression.Operator == ComparisonOperator.Equals
+                    && expression.Left is ResourceFieldChainExpression { Fields: [AttrAttribute field] } && field.Equals(auth0Id)
+                    && expression.Right is LiteralConstantExpression { TypedValue: string value } && value == login
+                    ? new ComparisonExpression(ComparisonOperator.Equals,
+                        new ResourceFieldChainExpression(id), new LiteralConstantExpression(userId))
+                    : base.VisitComparison(expression, argument);
+            }
+        }
+
         public override IQueryable<User> FromCurrentUser(IQueryable<User>? entities = null)
         {
             return UsersUsers(entities ?? GetAll());
