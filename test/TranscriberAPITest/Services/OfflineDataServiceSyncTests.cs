@@ -53,6 +53,14 @@ public partial class OfflineDataServiceTests
         FakeS3Service s3 = (FakeS3Service)provider.GetRequiredService<IS3Service>();
         string name = $"sync-{Guid.NewGuid():N}.itf";
         await s3.UploadFileAsync(new MemoryStream(file), true, name, "imports");
+        //every call is a request from a client, as in the app (a test may already be one). Set here, not in an
+        //async helper this calls: the request is carried by the async flow, and a helper's setting ends with it
+        IHttpContextAccessor http = provider.GetRequiredService<IHttpContextAccessor>();
+        if (http.HttpContext == null)
+        {
+            http.HttpContext = new DefaultHttpContext();
+            http.HttpContext.Request.Headers["x-fp"] = "test-client";
+        }
         List<Fileresponse> responses = [];
         int start = 0;
         for (int call = 0; call < maxCalls; call++)
@@ -1336,5 +1344,71 @@ public partial class OfflineDataServiceTests
         Assert.Equal("Offline name", db.Sections.AsNoTracking().Single(x => x.Id == 45).Name);
         JArray report = JArray.Parse(responses[^1].Message);
         Assert.Equal(reported, report.Any(r => (string?)r["type"] == "section"));
+    }
+
+    //the report: offline, record the speaker's name and the vernacular, then a key term's translation; go online
+    private static byte[] SpeakerAndTermFile() => ProjectFile(
+        ("H_mediafiles", [
+            Row("mediafiles", "mf-speaker", new { originalFile = "speaker.mp3", s3file = "speaker.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "44" }),
+            Row("mediafiles", "mf-vern", new { originalFile = "vern.mp3", s3file = "vern.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "44", ["passage"] = "46" }),
+            Row("mediafiles", "mf-term", new { originalFile = "term.mp3", s3file = "term.mp3", contentType = "audio/mpeg", versionNumber = 1 },
+                new() { ["plan"] = "44" })]),
+        ("I_intellectualpropertys", [Row("intellectualpropertys", "ip-1",
+            new Dictionary<string, object> { ["rights-holder"] = "Speaker", ["offline-mediafile-id"] = "mf-speaker", ["last-modified-by"] = 2 },
+            new() { ["organization"] = "40", ["release-mediafile"] = "mf-speaker" })]),
+        ("J_orgkeytermtargets", [Row("orgkeytermtargets", "kt-1",
+            new Dictionary<string, object> { ["term-index"] = 5, ["target"] = "word", ["offline-mediafile-id"] = "mf-term" },
+            new() { ["organization"] = "40", ["mediafile"] = "mf-term" })]));
+
+    [Fact]
+    public async Task ImportSync_SpeakerAndTermTranslation_AreAddedOnce()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        List<Fileresponse> first = await ImportSync(provider, SpeakerAndTermFile(), 43);
+        List<Fileresponse> again = await ImportSync(provider, SpeakerAndTermFile(), 43);
+
+        Assert.Equal(HttpStatusCode.OK, first[^1].Status);
+        Assert.Equal(HttpStatusCode.OK, again[^1].Status);
+        Intellectualproperty ip = Assert.Single(db.IntellectualPropertys.AsNoTracking());
+        Orgkeytermtarget kt = Assert.Single(db.Orgkeytermtargets.AsNoTracking());
+        Assert.Equal(3, db.Mediafiles.AsNoTracking().Count());
+        Assert.Equal(db.Mediafiles.Single(m => m.OfflineId == "mf-speaker").Id, ip.ReleaseMediafileId);
+        Assert.Equal(db.Mediafiles.Single(m => m.OfflineId == "mf-term").Id, kt.MediafileId);
+    }
+
+    //the desktop drops its offline copy of a row when the row comes back in its next data-changes pull. That pull
+    //leaves out the client's own saves (same user and x-fp), so everything the sync wrote must not look like one
+    [Fact]
+    public async Task ImportSync_RowsItWrites_ComeBackInTheClientsNextPull()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Users.Add(new User { Id = 2, Name = "Someone else", Email = "else@example.com", ExternalId = "else" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        IHttpContextAccessor http = provider.GetRequiredService<IHttpContextAccessor>();
+        http.HttpContext = new DefaultHttpContext();
+        http.HttpContext.Request.Headers["x-fp"] = "client-a";
+
+        List<Fileresponse> calls = await ImportSync(provider, SpeakerAndTermFile(), 43);
+
+        Assert.Equal(HttpStatusCode.OK, calls[^1].Status);
+        Assert.Equal("client-a", http.HttpContext.GetFP()); //the request is the client's again
+        //what the pull leaves out for this client
+        static bool Hidden(BaseModel x) => x.LastModifiedBy == 1 && x.LastModifiedOrigin == "client-a";
+        Assert.DoesNotContain(db.IntellectualPropertys.AsNoTracking().AsEnumerable(), Hidden);
+        Assert.DoesNotContain(db.Orgkeytermtargets.AsNoTracking().AsEnumerable(), Hidden);
+        Assert.DoesNotContain(db.Mediafiles.AsNoTracking().AsEnumerable(), Hidden);
+        //changed by the user who imported them
+        Assert.Equal(1, Assert.Single(db.IntellectualPropertys.AsNoTracking()).LastModifiedBy);
+        Assert.Equal(1, Assert.Single(db.Orgkeytermtargets.AsNoTracking()).LastModifiedBy);
     }
 }

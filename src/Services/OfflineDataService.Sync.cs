@@ -50,6 +50,7 @@ namespace SIL.Transcriber.Services
             Tables.Sections,
             Tables.Passages,
             Tables.Mediafiles,
+            Tables.Mediareplacements,
             Tables.PassageStateChanges,
             Tables.SectionResources,
             Tables.SectionResourceUsers,
@@ -59,7 +60,8 @@ namespace SIL.Transcriber.Services
             Tables.Comments,
         ];
 
-        //never taken from the file - the server owns these. date-updated is when the server saved it (SyncSaveChangesAsync)
+        //never taken from the file - the server owns these. date-updated is when the server saved it, and last-modified-by
+        //the user importing (SyncSaveChangesAsync)
         private static readonly HashSet<string> SyncIgnoredAttributes =
             ["id-list", "date-updated", "last-modified-origin", "offline-id", "slug"];
         //...and per type. s3folder: the client doesn't know about it - a recording's file goes in its plan's folder
@@ -626,21 +628,22 @@ namespace SIL.Transcriber.Services
             return (string)SerializeMethod.MakeGenericMethod(row.GetType()).Invoke(this, [row])!;
         }
 
-        //every row added or changed is stamped with when the server saved it, so other clients pull it
+        //what the import's rows are saved as: not the client's own fingerprint - its next data-changes pull leaves out
+        //its own saves, and it needs these back to swap its offline copies for them
+        private const string SyncOrigin = "electron";
+
+        //before every save the import makes: the online rules it shares (joining a team, publishing) set a
+        //fingerprint of their own and leave it there
+        private void SyncAsOffline() => HttpContext?.SetFP(SyncOrigin);
+
+        //a standard save: changed by the user importing, at the server's time, from SyncOrigin
         private async Task SyncSaveChangesAsync()
         {
-            DateTime now = DateTime.UtcNow;
-            List<EntityEntry> added = [];
-            foreach (EntityEntry entry in dbContext.ChangeTracker.Entries()
-                .Where(e => e.State is EntityState.Added or EntityState.Modified))
-            {
-                if (entry.Entity is ITrackDate row)
-                    row.DateUpdated = now;
-                //the database makes a new team's and plan's slug - a recording's folder is built from them
-                if (entry.State == EntityState.Added && entry.Entity is Organization or Plan)
-                    added.Add(entry);
-            }
-            _ = await dbContext.SaveChangesNoTimestampAsync();
+            //the database makes a new team's and plan's slug - a recording's folder is built from them
+            List<EntityEntry> added = [.. dbContext.ChangeTracker.Entries()
+                .Where(e => e.State == EntityState.Added && e.Entity is Organization or Plan)];
+            SyncAsOffline();
+            _ = await dbContext.SaveChangesAsync();
             //as the copy import does: read them again, or the recordings that follow go in a folder without the slug
             foreach (EntityEntry entry in added)
                 await entry.ReloadAsync();

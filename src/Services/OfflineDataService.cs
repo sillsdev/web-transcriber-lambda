@@ -2485,6 +2485,7 @@ namespace SIL.Transcriber.Services
                 if (rejected != null)
                     return rejected;
             }
+            string? clientFingerprint = HttpContext?.GetFP(); //the import saves as SyncOrigin - put the client's back after
             try
             {
                 int startId = -1;
@@ -2534,6 +2535,7 @@ namespace SIL.Transcriber.Services
                     if (planId <= 0) //don't return incomplete - the client would keep resuming
                         Logger.LogWarning("Sync import {File}: no plan for the file's project, offline links not resolved", sFile);
                     //its stages start over on each call, so a call with nothing else to do finishes it
+                    SyncAsOffline();
                     complete = UpdateOfflineIds(cleanupOnly ? DateTime.MaxValue : dtBail, planId);
                     //a call that runs out of time comes back here (start stays past the steps) for the sections left
                     if (complete)
@@ -2562,6 +2564,13 @@ namespace SIL.Transcriber.Services
                         ),
                     sFile
                 );
+            }
+            finally
+            {
+                if (clientFingerprint != null)
+                    HttpContext?.SetFP(clientFingerprint);
+                else
+                    _ = HttpContext?.Request.Headers.Remove("x-fp");
             }
         }
         private static DateTime? CheckSILTranscriber(ZipArchive archive)
