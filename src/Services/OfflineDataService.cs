@@ -1560,7 +1560,7 @@ namespace SIL.Transcriber.Services
                                 .Where(s => s.OrganizationId == project.OrganizationId && !s.Archived);
                     if (
                        !CheckAdd(
-                           20,
+                           21,
                            dtBail,
                            start,
                            ref startNext,

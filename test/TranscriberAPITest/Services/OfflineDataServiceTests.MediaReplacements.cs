@@ -35,6 +35,8 @@ public partial class OfflineDataServiceTests
             Replacement(LiveReplacementId, 2501, 2851, 2852),
             Replacement(ArchivedReplacementId, 2501, 2851, null),
             Replacement(OtherProjectReplacementId, 2502, 2853, null));
+        dbContext.Organizationschemes.Add(new Organizationscheme { Id = 2881, Name = "Export Scheme", OrganizationId = 2001 });
+        dbContext.Organizationschemesteps.Add(new Organizationschemestep { Id = 2882, OrganizationschemeId = 2881 });
         return fixture.ProjectId;
     }
 
@@ -95,6 +97,9 @@ public partial class OfflineDataServiceTests
         using ZipArchive archive = OpenArchive(archiveBytes);
         Assert.NotNull(archive.GetEntry("data/I_mediareplacements.json"));
         Assert.Equal([LiveReplacementId.ToString()], GetEntryIds(archiveBytes, "I_mediareplacements.json"));
+        // the steps after the new one still run - each export step has its own number
+        Assert.Equal(["2881"], GetEntryIds(archiveBytes, "organizationschemes.json"));
+        Assert.Equal(["2882"], GetEntryIds(archiveBytes, "organizationschemesteps.json"));
     }
 
     [Fact]
