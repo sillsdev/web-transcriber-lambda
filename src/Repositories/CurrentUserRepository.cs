@@ -30,6 +30,8 @@ namespace SIL.Transcriber.Repositories
         private ICurrentUserContext CurrentUserContext { get; } = currentUserContext;
         protected ILogger<User> Logger { get; set; } = loggerFactory.CreateLogger<User>();
         private User? curUser;
+        //the auth0 id this request logged in with - for a merged duplicate, not the current user's own
+        public string LoginAuth0Id => GetVarOrDefault("SIL_TR_DEBUGUSER", CurrentUserContext.Auth0Id);
         // memoize once per local thread,
         // since the current user can't change in a single request
         // this should be ok.
@@ -37,7 +39,7 @@ namespace SIL.Transcriber.Repositories
         {
             if (curUser == null)
             {
-                string auth0Id = GetVarOrDefault("SIL_TR_DEBUGUSER", CurrentUserContext.Auth0Id);
+                string auth0Id = LoginAuth0Id;
 
                 curUser = dbContext.Users
                     .Where(user => !user.Archived && (user.ExternalId ?? "").Equals(auth0Id))

@@ -20,31 +20,61 @@ namespace TranscriberAPI.Tests.Repositories;
 
 public class UserRepositoryTests
 {
+    private const string DupAuth0Id = "oauth2|Paratext-Transcriber|dup";
+    private const string TeammateAuth0Id = "google-oauth2|teammate";
+
     [Fact]
     public async Task Auth0IdFilter_ForMergedDuplicate_ReturnsOldestUser()
     {
-        const string dupAuth0Id = "oauth2|Paratext-Transcriber|dup";
-        using AppDbContext dbContext = CreateDbContext(dupAuth0Id);
+        Assert.Equal(new[] { 1 }, await FindUsers(Auth0Is(DupAuth0Id)));
+    }
+
+    [Fact]
+    public async Task Auth0IdFilter_ForSomeoneElse_IsNotTheCurrentUser()
+    {
+        Assert.Equal(new[] { 3 }, await FindUsers(Auth0Is(TeammateAuth0Id)));
+    }
+
+    [Fact]
+    public async Task Auth0IdFilter_KeepsTheRestOfTheFilter()
+    {
+        // not(me) excludes the user it was merged into (the duplicate row itself is listed as it is in any team list)
+        int[] notMe = await FindUsers(new NotExpression(Auth0Is(DupAuth0Id)));
+        Assert.DoesNotContain(1, notMe);
+        Assert.Contains(3, notMe);
+        // or(me, teammate) finds both
+        Assert.Equal(new[] { 1, 3 }, await FindUsers(new LogicalExpression(LogicalOperator.Or, Auth0Is(DupAuth0Id), Auth0Is(TeammateAuth0Id))));
+    }
+
+    private static ComparisonExpression Auth0Is(string auth0Id) => new(
+        ComparisonOperator.Equals,
+        new ResourceFieldChainExpression(UserType.GetAttributeByPublicName("auth0-id")),
+        new LiteralConstantExpression(auth0Id));
+
+    private static ResourceType UserType { get; } = new ServiceCollection().AddLogging()
+        .AddSingleton(CreateDbContext(DupAuth0Id))
+        .AddJsonApi<AppDbContext>().BuildServiceProvider()
+        .GetRequiredService<IResourceGraph>().GetResourceType<User>();
+
+    // the duplicate (DupAuth0Id) is logged in; it was merged into user 1. User 3 is a teammate in the same organization.
+    private static async Task<int[]> FindUsers(FilterExpression filter)
+    {
+        using AppDbContext dbContext = CreateDbContext(DupAuth0Id);
         dbContext.Users.AddRange(
             new User { Id = 1, Email = "same@example.com", ExternalId = "google-oauth2|oldest" },
-            new User { Id = 2, Email = "same@example.com", ExternalId = dupAuth0Id });
+            new User { Id = 2, Email = "same@example.com", ExternalId = DupAuth0Id },
+            new User { Id = 3, Email = "teammate@example.com", ExternalId = TeammateAuth0Id });
         dbContext.Organizations.Add(new Organization { Id = 10, Name = "Team" });
         //the duplicate's copy of a membership the oldest user already had is archived by the merge
         dbContext.Organizationmemberships.AddRange(
             new Organizationmembership { Id = 100, UserId = 1, OrganizationId = 10 },
-            new Organizationmembership { Id = 101, UserId = 2, OrganizationId = 10, Archived = true });
+            new Organizationmembership { Id = 101, UserId = 2, OrganizationId = 10, Archived = true },
+            new Organizationmembership { Id = 102, UserId = 3, OrganizationId = 10 });
         dbContext.SaveChanges();
-        (UserRepository repository, ResourceType userType) = CreateRepository(dbContext, dupAuth0Id);
+        (UserRepository repository, ResourceType userType) = CreateRepository(dbContext, DupAuth0Id);
 
-        IReadOnlyCollection<User> users = await repository.GetAsync(new QueryLayer(userType)
-        {
-            Filter = new ComparisonExpression(
-                ComparisonOperator.Equals,
-                new ResourceFieldChainExpression(userType.GetAttributeByPublicName("auth0-id")),
-                new LiteralConstantExpression(dupAuth0Id))
-        }, CancellationToken.None);
-
-        Assert.Equal(1, Assert.Single(users).Id);
+        IReadOnlyCollection<User> users = await repository.GetAsync(new QueryLayer(userType) { Filter = filter }, CancellationToken.None);
+        return [.. users.Select(u => u.Id).Order()];
     }
 
     private static AppDbContext CreateDbContext(string auth0Id)
