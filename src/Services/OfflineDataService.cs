@@ -5489,7 +5489,11 @@ namespace SIL.Transcriber.Services
                                     {
                                         Passage = null!,
                                         ReplacementMediafile = null!
-                                    }, "");
+                                    }, mapKey); //with the map key the archive's id isn't kept as the new row's id
+                                    //the ids below are the copies - don't let a looked-up navigation override them
+                                    mr.Passage = null!;
+                                    mr.ReplacementMediafile = null!;
+                                    mr.OutputMediafile = null;
                                     string sourcePassageId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "passage", "passage-id", "passageId");
                                     string sourceReplacementMediafileId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "replacement-mediafile", "replacement-mediafile-id", "replacementMediafileId");
                                     string sourceOutputMediafileId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "output-mediafile", "output-mediafile-id", "outputMediafileId");
