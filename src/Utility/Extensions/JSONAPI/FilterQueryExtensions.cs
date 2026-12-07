@@ -15,7 +15,7 @@ namespace SIL.Transcriber.Utility.Extensions.JSONAPI
         public const string PROJECT_UPDATED_DATE = "project-date";
         public const string VERSION = "version";
         public const string JSONFILTER = "json";
-        public const string AUTH0ID = "auth0Id";
+        public const string AUTH0ID = "auth0-id";
         public const string CURRENTUSER = "current";
         public const string ID = "id";
     }

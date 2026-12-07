@@ -4,6 +4,7 @@ using JsonApiDotNetCore.Resources;
 using Microsoft.EntityFrameworkCore;
 using SIL.Transcriber.Data;
 using SIL.Transcriber.Models;
+using SIL.Transcriber.Utility.Extensions.JSONAPI;
 
 namespace SIL.Transcriber.Repositories
 {
@@ -73,6 +74,15 @@ namespace SIL.Transcriber.Repositories
         }
 
         #region Overrides
+        protected override IQueryable<User> ApplyQueryLayer(QueryLayer layer)
+        {
+            //a duplicate (same email) logging in looks itself up by its own auth0 id:
+            //answer with the user it was merged into, which is the user the api acts as
+            return CurrentUser != null && (layer.Filter?.Has(FilterConstants.AUTH0ID) ?? false)
+                ? new[] { CurrentUser }.AsAsyncQueryable()
+                : base.ApplyQueryLayer(layer);
+        }
+
         public override IQueryable<User> FromCurrentUser(IQueryable<User>? entities = null)
         {
             return UsersUsers(entities ?? GetAll());
