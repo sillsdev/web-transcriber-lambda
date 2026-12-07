@@ -86,6 +86,7 @@ namespace SIL.Transcriber.Services
             {Tables.Sections,'F'},
             {Tables.Passages,'G'},
             {Tables.Mediafiles,'H'},
+            {Tables.Mediareplacements,'I'},
             {Tables.OrgKeyTermReferences,'H'},
             {Tables.PassageStateChanges,'H'},
             {Tables.Bibles, 'I' }, //because it has mediafiles in it
@@ -1027,7 +1028,7 @@ namespace SIL.Transcriber.Services
         }
         public Fileresponse ExportProjectPTF(int projectId, int start)
         {
-            const int LAST_ADD = 25;
+            const int LAST_ADD = 26;
             const string ext = ".ptf";
             int startNext = start;
             //give myself 15 seconds to get as much as I can...
@@ -1361,6 +1362,22 @@ namespace SIL.Transcriber.Services
                             start,
                             ref startNext,
                             zipArchive,
+                            Tables.Mediareplacements,
+                            () => dbContext.MediareplacementsData
+                                .Where(mr => !mr.Archived && exportedPassageIds.Contains(mr.PassageId))
+                                .OrderBy(mr => mr.Id)
+                                .ToList()
+                        )
+                    )
+                        break;
+
+                    if (
+                        !CheckAdd(
+                            9,
+                            dtBail,
+                            start,
+                            ref startNext,
+                            zipArchive,
                             Tables.ArtifactCategorys,
                             () => categories().ToList()
                         )
@@ -1368,7 +1385,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            9,
+                            10,
                             dtBail,
                             start,
                             ref startNext,
@@ -1380,7 +1397,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            10,
+                            11,
                             dtBail,
                             start,
                             ref startNext,
@@ -1397,7 +1414,7 @@ namespace SIL.Transcriber.Services
                     IQueryable<Discussion> discussions = PlanDiscussions(PlanMedia(plans));
                     if (
                         !CheckAdd(
-                            11,
+                            12,
                             dtBail,
                             start,
                             ref startNext,
@@ -1409,7 +1426,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            12,
+                            13,
                             dtBail,
                             start,
                             ref startNext,
@@ -1425,7 +1442,7 @@ namespace SIL.Transcriber.Services
 
                     if (
                         !CheckAdd(
-                            13,
+                            14,
                             dtBail,
                             start,
                             ref startNext,
@@ -1437,7 +1454,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            14,
+                            15,
                             dtBail,
                             start,
                             ref startNext,
@@ -1462,7 +1479,7 @@ namespace SIL.Transcriber.Services
                                     );
                     if (
                         !CheckAdd(
-                            15,
+                            16,
                             dtBail,
                             start,
                             ref startNext,
@@ -1474,7 +1491,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            16,
+                            17,
                             dtBail,
                             start,
                             ref startNext,
@@ -1489,7 +1506,7 @@ namespace SIL.Transcriber.Services
 
                     if (
                         !CheckAdd(
-                            17,
+                            18,
                             dtBail,
                             start,
                             ref startNext,
@@ -1514,7 +1531,7 @@ namespace SIL.Transcriber.Services
                     }
                     if (
                         !CheckAdd(
-                            18,
+                            19,
                             dtBail,
                             start,
                             ref startNext,
@@ -1526,7 +1543,7 @@ namespace SIL.Transcriber.Services
                         break;
                     if (
                         !CheckAdd(
-                            19,
+                            20,
                             dtBail,
                             start,
                             ref startNext,
@@ -1543,7 +1560,7 @@ namespace SIL.Transcriber.Services
                                 .Where(s => s.OrganizationId == project.OrganizationId && !s.Archived);
                     if (
                        !CheckAdd(
-                           20,
+                           21,
                            dtBail,
                            start,
                            ref startNext,
@@ -1554,7 +1571,7 @@ namespace SIL.Transcriber.Services
                    )
                         break;
                     if (!CheckAdd(
-                            21,
+                            22,
                             dtBail,
                             start,
                             ref startNext,
@@ -1568,7 +1585,7 @@ namespace SIL.Transcriber.Services
                     )
                         break;
                     if (!CheckAdd(
-                            22,
+                            23,
                             dtBail,
                             start,
                             ref startNext,
@@ -1587,7 +1604,7 @@ namespace SIL.Transcriber.Services
                     )
                         break;
                     if (!CheckAdd(
-                            23,
+                            24,
                             dtBail,
                             start,
                             ref startNext,
@@ -1598,7 +1615,7 @@ namespace SIL.Transcriber.Services
                     )
                         break;
                     if (!CheckAdd(
-                            24,
+                            25,
                             dtBail,
                             start,
                             ref startNext,
@@ -3786,6 +3803,33 @@ namespace SIL.Transcriber.Services
                    });
             }
         }
+        private IdMap CopyMediareplacements(List<Mediareplacement> lst, DateTime? dtBail)
+        {
+            Dictionary<string, Mediareplacement> map = [];
+            IdMap result = [];
+            for (int ix = 0; ix < lst.Count && (dtBail == null || DateTime.Now < dtBail); ix++)
+            {
+                Mediareplacement mr = lst[ix];
+                string id = mr.OfflineId ?? "error";
+                if (id == "error")
+                    continue;
+                if (mr.PassageId <= 0 || mr.ReplacementMediafileId <= 0)
+                {
+                    result.TryAdd(id, -1);
+                    continue;
+                }
+                if (!map.ContainsKey(id))
+                {
+                    mr.DateUpdated = DateTime.UtcNow;
+                    EntityEntry<Mediareplacement> entry = dbContext.Mediareplacements.Add(mr);
+                    map.Add(id, entry.Entity);
+                }
+            }
+            dbContext.SaveChanges();
+            foreach (KeyValuePair<string, Mediareplacement> kvp in map)
+                result.TryAdd(kvp.Key, kvp.Value.Id);
+            return result;
+        }
         private IdMap CopySharedResources(List<Sharedresource> lst, IdMap srmap, DateTime? dtBail)
         {
             IdMap.KeyCollection alreadydone = srmap.Keys;
@@ -4691,6 +4735,43 @@ namespace SIL.Transcriber.Services
                             }
                             break;
 
+                        case Tables.Mediareplacements:
+                            IdMap mrMap = GetMap(Tables.Mediareplacements, mapKey);
+                            IQueryable<Mediareplacement> sourceMediareplacements = dbContext.MediareplacementsData
+                                .Join(sourcepassages, mr => mr.PassageId, p => p.Id, (mr, p) => mr)
+                                .Where(x => !x.Archived)
+                                .OrderBy(x => x.Id);
+                            int totalMediareplacementCount = sourceMediareplacements.Count();
+                            while (mrMap.Count < totalMediareplacementCount && DateTime.Now < dtBail)
+                            {
+                                List<Mediareplacement> sourceChunk = [.. sourceMediareplacements.Skip(mrMap.Count).Take(DataChunkSize)];
+                                List<Mediareplacement> chunk = [.. sourceChunk.Select(mr =>
+                                {
+                                    int? mappedOutput = mr.OutputMediafileId == null
+                                        ? null
+                                        : GetMediafileMap(mapKey).GetValueOrDefault(mr.OutputMediafileId ?? 0);
+                                    return new Mediareplacement
+                                    {
+                                        Passage = null!,
+                                        ReplacementMediafile = null!,
+                                        PassageId = GetMappedId(Tables.Passages, mapKey, mr.PassageId.ToString()) ?? 0,
+                                        ReplacementMediafileId = GetMediafileMap(mapKey).GetValueOrDefault(mr.ReplacementMediafileId),
+                                        OutputMediafileId = mappedOutput > 0 ? mappedOutput : null,
+                                        SelectionStart = mr.SelectionStart,
+                                        SelectionEnd = mr.SelectionEnd,
+                                        OfflineId = mr.StringId,
+                                    };
+                                })];
+                                IdMap newIds = CopyMediareplacements(chunk, dtBail);
+                                SaveMap(newIds, name, mapKey);
+                                mrMap = MergeIdMaps(mrMap, newIds);
+                            }
+                            if (mrMap.Count == totalMediareplacementCount)
+                                ix++;
+                            else
+                                status = string.Format("{0} {1}/{2}", status, mrMap.Count, totalMediareplacementCount);
+                            break;
+
                         case Tables.PassageStateChanges:
                             //don't copy the passage state changes
                             ix++;
@@ -5385,6 +5466,53 @@ namespace SIL.Transcriber.Services
                             if (mfMap.Count < totalCount)
                             {
                                 status = $"{name} {mfMap.Count}/{lst.Count}";
+                                entryNum--; //we must have bailed out because of time, so continue to start here.
+                            }
+                            break;
+
+                        case Tables.Mediareplacements:
+                            if (sourceProjectPassageIds.Count == 0)
+                                sourceProjectPassageIds = GetSourceIdsFromMap(mapKey, Tables.Passages, true);
+                            List<ResourceObject> sourceProjectMediareplacements = [.. lst.Where(ro =>
+                                sourceProjectPassageIds.Contains(GetRelationshipOrAttributeId<Mediareplacement>(ro, "passage", "passage-id", "passageId"))
+                            )];
+                            IdMap mrmap = GetMap(name, mapKey);
+                            int mediareplacementTotal = sourceProjectMediareplacements.Count;
+                            List<ResourceObject> pendingMediareplacements = [.. sourceProjectMediareplacements.Where(ro => !mrmap.ContainsKey(ro.Id ?? ""))];
+                            while (pendingMediareplacements.Count > 0 && DateTime.Now < dtBail)
+                            {
+                                List<ResourceObject> tmpchunk = [.. pendingMediareplacements.Take(DataChunkSize)];
+                                List<Mediareplacement> mrlst = [];
+                                foreach (ResourceObject ro in tmpchunk)
+                                {
+                                    Mediareplacement mr = ResourceObjectToResource(ro, new Mediareplacement
+                                    {
+                                        Passage = null!,
+                                        ReplacementMediafile = null!
+                                    }, mapKey); //with the map key the archive's id isn't kept as the new row's id
+                                    //the ids below are the copies - don't let a looked-up navigation override them
+                                    mr.Passage = null!;
+                                    mr.ReplacementMediafile = null!;
+                                    mr.OutputMediafile = null;
+                                    string sourcePassageId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "passage", "passage-id", "passageId");
+                                    string sourceReplacementMediafileId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "replacement-mediafile", "replacement-mediafile-id", "replacementMediafileId");
+                                    string sourceOutputMediafileId = GetRelationshipOrAttributeId<Mediareplacement>(ro, "output-mediafile", "output-mediafile-id", "outputMediafileId");
+                                    mr.PassageId = GetCopiedId(Tables.Passages, mapKey, sourcePassageId) ?? 0;
+                                    mr.ReplacementMediafileId = GetCopiedId(Tables.Mediafiles, mapKey, sourceReplacementMediafileId) ?? 0;
+                                    mr.OutputMediafileId = GetCopiedId(Tables.Mediafiles, mapKey, sourceOutputMediafileId);
+                                    mrlst.Add(mr);
+                                }
+                                IdMap newIds = CopyMediareplacements(mrlst, dtBail);
+                                SaveMap(newIds, name, mapKey);
+                                mrmap = MergeIdMaps(mrmap, newIds);
+                                int processedCount = Math.Min(newIds.Count, tmpchunk.Count);
+                                if (processedCount == 0)
+                                    break;
+                                pendingMediareplacements = [.. pendingMediareplacements.Skip(processedCount)];
+                            }
+                            if (pendingMediareplacements.Count > 0)
+                            {
+                                status = $"{name} {mediareplacementTotal - pendingMediareplacements.Count}/{mediareplacementTotal}";
                                 entryNum--; //we must have bailed out because of time, so continue to start here.
                             }
                             break;

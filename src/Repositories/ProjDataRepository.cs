@@ -174,6 +174,22 @@ namespace SIL.Transcriber.Repositories
                         )
                     )
                         break;
+
+                    if (version > 10)
+                    {
+                        IQueryable<Mediareplacement> mediareplacements = dbContext.MediareplacementsData
+                            .Join(psgs, mr => mr.PassageId, p => p.Id, (mr, p) => mr)
+                            .Where(x => !x.Archived).OrderBy(x => x.Id);
+                        if (
+                            !CheckAddData(9,
+                                mediareplacements,
+                                dtBail,
+                                ref iStartNext,
+                                ref data, resourceInfo
+                            )
+                        )
+                            break;
+                    }
                 }
                 iStartNext = -1; //Done!
             } while (false); //do it once

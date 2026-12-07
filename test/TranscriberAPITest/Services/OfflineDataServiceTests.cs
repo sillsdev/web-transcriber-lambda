@@ -18,7 +18,7 @@ using Xunit;
 
 namespace TranscriberAPI.Tests.Services;
 
-public class OfflineDataServiceTests
+public partial class OfflineDataServiceTests
 {
     private const string SourceOrganizationId = "1001";
     private const string ExtraOrganizationId = "1002";
@@ -516,7 +516,14 @@ public class OfflineDataServiceTests
 
     // a one-plan archive whose H_mediafiles holds the given recordings, with their audio as media/ entries
     private static byte[] CreateArchiveWithMedia(IServiceProvider serviceProvider,
-        Func<Plan, Passage, List<Mediafile>> media, params (string name, string contents)[] files)
+        Func<Plan, Passage, List<Mediafile>> media, params (string name, string contents)[] files) =>
+        CreateArchiveWithMedia(serviceProvider, media, null, files);
+
+    // ...and, when given, an I_mediareplacements entry built from the passage and those recordings
+    private static byte[] CreateArchiveWithMedia(IServiceProvider serviceProvider,
+        Func<Plan, Passage, List<Mediafile>> media,
+        Func<Passage, List<Mediafile>, List<Mediareplacement>>? replacements,
+        params (string name, string contents)[] files)
     {
         Organization sourceOrganization = new() { Id = int.Parse(SourceOrganizationId), Name = "Archive Source Organization", Slug = "archive-source-organization" };
         Project sourceProject = new()
@@ -571,7 +578,10 @@ public class OfflineDataServiceTests
             AddJsonEntry(archive, "data/E_plans.json", [sourcePlan], serviceProvider);
             AddJsonEntry(archive, "data/F_sections.json", [sourceSection], serviceProvider);
             AddJsonEntry(archive, "data/G_passages.json", [sourcePassage], serviceProvider);
-            AddJsonEntry(archive, "data/H_mediafiles.json", media(sourcePlan, sourcePassage), serviceProvider);
+            List<Mediafile> recordings = media(sourcePlan, sourcePassage);
+            AddJsonEntry(archive, "data/H_mediafiles.json", recordings, serviceProvider);
+            if (replacements != null)
+                AddJsonEntry(archive, "data/I_mediareplacements.json", replacements(sourcePassage, recordings), serviceProvider);
             foreach ((string fileName, string contents) in files)
                 WriteEntry(archive, $"media/{fileName}", contents);
         }
@@ -2647,8 +2657,19 @@ public class OfflineDataServiceTests
             });
         }
         public Task<bool> FileExistsAsync(string fileName, string folder = "", string bucket = "") => Task.FromResult(_objects.ContainsKey($"{folder}/{fileName}"));
-        public S3Response SignedUrlForGet(string fileName, string folder, string contentType) => new() { Status = HttpStatusCode.OK, Message = fileName };
-        public S3Response SignedUrlForPut(string fileName, string folder, string contentType, string bucket = "", string accesskey = "", string secret = "") => new() { Status = HttpStatusCode.OK, Message = fileName };
+        // every signed url asked for, as (file, folder)
+        public List<(string FileName, string Folder)> SignedGets { get; } = [];
+        public List<(string FileName, string Folder)> SignedPuts { get; } = [];
+        public S3Response SignedUrlForGet(string fileName, string folder, string contentType)
+        {
+            SignedGets.Add((fileName, folder));
+            return new() { Status = HttpStatusCode.OK, Message = fileName };
+        }
+        public S3Response SignedUrlForPut(string fileName, string folder, string contentType, string bucket = "", string accesskey = "", string secret = "")
+        {
+            SignedPuts.Add((fileName, folder));
+            return new() { Status = HttpStatusCode.OK, Message = fileName };
+        }
         public Task<string> GetFilename(string folder, string filename, bool overwrite = false, string suffix = "") => Task.FromResult(filename);
         public Task<S3Response> MakePublic(string fileName, string folder = "", string bucket = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });
         public Task<S3Response> BucketOwner(string fileName, string folder = "", string bucket = "") => Task.FromResult(new S3Response { Status = HttpStatusCode.OK });

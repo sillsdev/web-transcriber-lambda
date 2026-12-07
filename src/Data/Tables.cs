@@ -17,9 +17,11 @@ public static class Tables
     public const string IntellectualPropertys = "intellectualpropertys";
     public const string Invitations = "invitations";
     public const string Mediafiles = "mediafiles";
-    public const string Organizations = "organizations";
+    public const string Mediareplacements = "mediareplacements";
+
     public const string OrganizationBibles = "organizationbibles";
     public const string OrganizationMemberships = "organizationmemberships";
+    public const string Organizations = "organizations";
     public const string OrganizationSchemes = "organizationschemes";
     public const string OrganizationSchemeSteps = "organizationschemesteps";
     public const string OrgKeyTermReferences =  "orgkeytermreferences";
