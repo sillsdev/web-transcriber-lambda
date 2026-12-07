@@ -291,9 +291,9 @@ namespace SIL.Transcriber.Services
         {
             return await MyRepository.Publish(id, publishTo);
         }
-        public Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force)
+        public Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force, bool sectionHeaders)
         {
-            return MyRepository.QueueChapterAudio(planId, book, chapter, force);
+            return MyRepository.QueueChapterAudio(planId, book, chapter, force, sectionHeaders);
         }
         public Mediafile? GetLatest(int passageId)
         {

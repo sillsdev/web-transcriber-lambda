@@ -384,14 +384,11 @@ namespace SIL.Transcriber.Repositories
         }
 
         // Region label for a passage with no verse timings, in Mark Verses style: "1:1", "1:1-5" or "1:28-2:3".
-        private static string VerseRangeLabel(Passage p)
-        {
-            if (p.StartChapter != p.EndChapter && p.EndChapter != null)
-                return $"{p.StartChapter}:{p.StartVerse}-{p.EndChapter}:{p.EndVerse}";
-            return p.StartVerse == p.EndVerse || p.EndVerse == null
+        private static string VerseRangeLabel(Passage p) => p.StartChapter != p.EndChapter && p.EndChapter != null
+                ? $"{p.StartChapter}:{p.StartVerse}-{p.EndChapter}:{p.EndVerse}"
+                : p.StartVerse == p.EndVerse || p.EndVerse == null
                 ? $"{p.StartChapter}:{p.StartVerse}"
                 : $"{p.StartChapter}:{p.StartVerse}-{p.EndVerse}";
-        }
 
         private static bool PublishesToAkuo(string? publishTo) =>
             publishTo != null && (publishTo.Contains("Public") || publishTo.Contains("Beta") || publishTo.Contains("OBTHelps"));
@@ -416,7 +413,7 @@ namespace SIL.Transcriber.Repositories
         /// and are never split. Chapter-number (CHNUM) audio is included when ready, but is never required.
         /// Without force, every scripture passage in the chapter must have ready-to-share audio.
         /// </summary>
-        public async Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force)
+        public async Task<ChapterAudioResult> QueueChapterAudio(int planId, string book, int chapter, bool force, bool sectionHeaders = false)
         {
             book = book.Trim().ToUpperInvariant();
             if (!PlanRepository.UsersPlans(dbContext.Plans).Any(p => p.Id == planId))
@@ -458,8 +455,31 @@ namespace SIL.Transcriber.Repositories
             if (!included.Any(i => i.passage.PassagetypeId == null))
                 throw new ChapterAudioException($"No passages in {book} {chapter} have ready to share audio", 400, missing);
 
+            // What gets stitched, in order: each included passage, and with sectionHeaders, each section's header
+            // (its title recording) just before that section's first scripture passage in this chapter.
+            // A header belongs to the chapter its section starts in, so a section continuing from the previous
+            // chapter doesn't repeat its header. Headers are optional: one without audio is skipped, not missing.
+            Dictionary<int, (Section section, Mediafile media)> headers = sectionHeaders ? SectionHeaders(included, chapter) : [];
+            List<(Mediafile media, Passage? passage, Section? header)> inputs = [];
+            foreach ((Passage passage, Mediafile media) in included)
+            {
+                if (passage.PassagetypeId == null && headers.Remove(passage.SectionId, out (Section section, Mediafile media) header))
+                    inputs.Add((header.media, null, header.section));
+                inputs.Add((media, passage, null));
+            }
+            int headerCount = inputs.Count(i => i.header != null);
+
+            // The chapter's transcription: each input's transcription in the same order as the audio, one per line.
+            // A section header is a "\s" line (as the burrito text export writes it): its recording's transcription,
+            // or the section name when that recording has none. Inputs with no transcription are left out.
+            string transcription = string.Join("\n", inputs
+                .Select(i => i.header != null
+                    ? $"\\s {(string.IsNullOrWhiteSpace(i.media.Transcription) ? i.header.Name : i.media.Transcription).Trim()}"
+                    : (i.media.Transcription ?? "").Trim())
+                .Where(t => t != "" && t != "\\s"));
+
             string planFolder = PlanRepository.DirectoryName(plan);
-            List<string> inputKeys = [.. included.Select(i => $"{i.media.S3Folder?.TrimEnd('/') ?? planFolder}/{i.media.S3File}")];
+            List<string> inputKeys = [.. inputs.Select(i => $"{i.media.S3Folder?.TrimEnd('/') ?? planFolder}/{i.media.S3File}")];
 
             string topic = $"{book} {chapter}";
             // every chapter with a storage key counts, archived or not - its audio may exist and must not be overwritten.
@@ -501,6 +521,7 @@ namespace SIL.Transcriber.Repositories
                 ContentType = "audio/mpeg",
                 Languagebcp47 = scriptureMedia[0].Languagebcp47,
                 PerformedBy = performers.Count == 1 ? performers[0] : null,
+                Transcription = transcription == "" ? null : transcription,
                 ReadyToShare = missing.Count == 0,
                 PublishTo = !publish ? "{}"
                     : scriptureMedia.Select(m => m.PublishTo).FirstOrDefault(PublishesToAkuo) ?? "{\"Public\": \"true\"}",
@@ -512,18 +533,20 @@ namespace SIL.Transcriber.Repositories
 
             Passage first = included.First(i => i.passage.PassagetypeId == null).passage;
 
-            // Verse timings for each input, in order. apm-ffmpeg shifts them to where each passage lands in the
-            // chapter. A scripture passage with no verse timings gets one region covering the whole passage;
-            // chapter-number audio gets none.
+            // Timings for each input, in order. apm-ffmpeg shifts them to where each input lands in the chapter.
+            // A scripture passage with no verse timings gets one region covering the whole passage;
+            // a section header gets one region labeled "s{section number}" (e.g. "s3"); chapter-number audio gets none.
             JToken? timingParams = null;
-            var passageTimings = included.Select(i =>
+            var passageTimings = inputs.Select(i =>
             {
+                if (i.header != null)
+                    return new { regions = (JArray?)null, label = (string?)SectionHeaderLabel(i.header) };
                 (JToken? regionParams, JArray? regions) = VerseRegions(i.media.Segments);
                 timingParams ??= regionParams;
                 return new
                 {
                     regions,
-                    label = regions == null && i.passage.PassagetypeId == null ? VerseRangeLabel(i.passage) : null,
+                    label = regions == null && i.passage!.PassagetypeId == null ? VerseRangeLabel(i.passage) : null,
                 };
             }).ToList();
 
@@ -574,7 +597,39 @@ namespace SIL.Transcriber.Repositories
                 await dbContext.SaveChangesAsync();
                 throw new ChapterAudioException("Failed to queue chapter audio", 500);
             }
-            return new ChapterAudioResult(chapterMedia, missing, publish, included.Count);
+            return new ChapterAudioResult(chapterMedia, missing, publish, inputs.Count, headerCount);
+        }
+
+        private static string SectionHeaderLabel(Section s) =>
+            $"s{s.Sequencenum.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)}";
+
+        // Header audio for each section of the included passages whose first scripture passage is in this chapter,
+        // keyed by section id. The header is the section's title recording (published with the section).
+        private Dictionary<int, (Section section, Mediafile media)> SectionHeaders(
+            List<(Passage passage, Mediafile media)> included, int chapter)
+        {
+            List<int> sectionIds = [.. included.Select(i => i.passage.SectionId).Distinct()];
+            List<Section> sections = [.. dbContext.Sections
+                .Where(s => sectionIds.Contains(s.Id) && !s.Archived && s.TitleMediafileId != null)];
+            List<int> titleIds = [.. sections.Select(s => s.TitleMediafileId!.Value)];
+            Dictionary<int, Mediafile> titles = dbContext.Mediafiles
+                .Where(m => titleIds.Contains(m.Id) && !m.Archived && m.S3File != null && m.S3File != "")
+                .ToDictionary(m => m.Id);
+            Dictionary<int, Passage> firstScripture = dbContext.Passages
+                .Where(p => sectionIds.Contains(p.SectionId) && !p.Archived && p.PassagetypeId == null)
+                .AsEnumerable()
+                .GroupBy(p => p.SectionId)
+                .ToDictionary(g => g.Key, g => g.OrderBy(p => p.Sequencenum).First());
+
+            Dictionary<int, (Section, Mediafile)> headers = [];
+            foreach (Section s in sections)
+            {
+                if (titles.TryGetValue(s.TitleMediafileId!.Value, out Mediafile? title)
+                    && firstScripture.TryGetValue(s.Id, out Passage? first)
+                    && first.DestinationChapter() == chapter)
+                    headers[s.Id] = (s, title);
+            }
+            return headers;
         }
         #endregion
 
@@ -760,7 +815,7 @@ namespace SIL.Transcriber.Repositories
 
 namespace SIL.Transcriber.Repositories
 {
-    public record ChapterAudioResult(Models.Mediafile Mediafile, List<string> Missing, bool Published, int IncludedCount);
+    public record ChapterAudioResult(Models.Mediafile Mediafile, List<string> Missing, bool Published, int IncludedCount, int SectionHeaderCount);
 
     public class ChapterAudioException(string message, int statusCode, List<string>? missing = null) : Exception(message)
     {
