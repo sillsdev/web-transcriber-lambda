@@ -35,7 +35,8 @@ namespace SIL.Transcriber.Services
         IJsonApiOptions options,
         IHttpContextAccessor httpContextAccessor,
         SectionRepository sectionRepository,
-        BibleRepository bibleRepository
+        BibleRepository bibleRepository,
+        SharedResourceRepository sharedResourceRepository
 
         ) : IOfflineDataService
     {
@@ -62,6 +63,7 @@ namespace SIL.Transcriber.Services
         readonly private HttpContext? HttpContext = httpContextAccessor.HttpContext;
         readonly private SectionRepository SectionRepository = sectionRepository;
         readonly private BibleRepository BibleRepository = bibleRepository;
+        readonly private SharedResourceRepository SharedResourceRepository = sharedResourceRepository;
 
         private readonly Dictionary<string,char> TableOrder = new()
         {
@@ -1736,6 +1738,50 @@ namespace SIL.Transcriber.Services
         //make every call stop after one row
         public int SyncTimeBudgetSeconds { get; set; } = 20;
 
+        //the upload being imported (an .itfs's files are imported under it) - see SyncAliasKey
+        private string? syncUpload;
+
+        //an .itfs's files refused or failed so far, next to the upload
+        private static string SyncErrorsFile(string upload) => upload + ".errors.json";
+
+        private async Task<List<string>> SyncSavedErrorsAsync(string sFile)
+        {
+            string name = SyncErrorsFile(sFile);
+            if (!await _S3Service.FileExistsAsync(name, "imports"))
+                return [];
+            S3Response saved = await _S3Service.ReadObjectDataAsync(name, "imports");
+            if (saved.FileStream == null)
+                return [];
+            using StreamReader reader = new(saved.FileStream);
+            return JsonSerializer.Deserialize<List<string>>(await reader.ReadToEndAsync()) ?? [];
+        }
+
+        private async Task SyncSaveErrorsAsync(string sFile, List<string> errors)
+        {
+            string name = SyncErrorsFile(sFile);
+            if (errors.Count > 0)
+            {
+                using MemoryStream stream = new(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(errors)));
+                _ = await _S3Service.UploadFileAsync(stream, true, name, "imports");
+            }
+            else if (await _S3Service.FileExistsAsync(name, "imports"))
+                _ = await _S3Service.RemoveFile(name, "imports");
+        }
+
+        //the offline ids an upload matched to existing rows, kept until it's done (resumed calls need them)
+        private static string SyncAliasKey(string upload) => "itf:" + upload;
+
+        private Fileresponse SyncUploadDone(string sFile, Fileresponse fr)
+        {
+            if (fr.Status != HttpStatusCode.PartialContent)
+            {
+                string key = SyncAliasKey(sFile);
+                dbContext.Copyprojects.RemoveRange(dbContext.Copyprojects.Where(c => c.Newprojid == key));
+                _ = dbContext.SaveChanges();
+            }
+            return fr;
+        }
+
         public async Task<Fileresponse> ImportSyncFileAsync(string sFile, int fileIndex, int start)
         {
             DateTime dtBail = DateTime.Now.AddSeconds(SyncTimeBudgetSeconds);
@@ -1743,26 +1789,18 @@ namespace SIL.Transcriber.Services
             if (response.FileStream == null)
                 return FileNotFound(sFile);
             ZipArchive archive = new(response.FileStream);
+            syncUpload = sFile;
 
             if (IsDirectSyncArchive(archive))
             {
                 Fileresponse fr = await ProcessSyncFileAsync(archive, 0, sFile, start, dtBail);
                 fr.Startindex = string.Format("0/{0}", fr.Startindex);
-                return fr;
+                return SyncUploadDone(sFile, fr);
             }
 
             List<string> report = [];
-            List<string> errors = [];
-            //a resumed call: the files before this one were done on earlier calls. The ones refused before anything
-            //went in are found again (a cheap check) so the bundle's last response still reports them.
-            for (int ix = 0; ix < fileIndex && ix < archive.Entries.Count; ix++)
-            {
-                ZipArchiveEntry entry = archive.Entries[ix];
-                using ZipArchive zipEntry = new(entry.Open());
-                Fileresponse? rejected = SyncFileRejected(zipEntry, 0, entry.Name);
-                if (rejected != null)
-                    errors.Add(JsonSerializer.Serialize(rejected));
-            }
+            //a resumed call: the files refused or failed on earlier calls, so the bundle's last response reports them
+            List<string> errors = fileIndex > 0 || start > 0 ? await SyncSavedErrorsAsync(sFile) : [];
             string startIndex = "0/0";
             for (int ix = fileIndex; ix < archive.Entries.Count; ix++)
             {
@@ -1790,9 +1828,11 @@ namespace SIL.Transcriber.Services
             }
             _ = report.RemoveAll(s => s.Length == 0);
             _ = errors.RemoveAll(s => s.Length == 0);
+            //kept with the upload until the bundle is done - only the call that hits an error has it otherwise
+            await SyncSaveErrorsAsync(sFile, startIndex == "0/0" ? [] : errors);
             //unfinished work wins over errors: the client only carries on after partial content, and the errors are
             //reported once the bundle is done
-            return errors.Count > 0 && startIndex == "0/0"
+            return SyncUploadDone(sFile, errors.Count > 0 && startIndex == "0/0"
                 ? ErrorResponse(
                     "{\"errors\": ["
                         + string.Join(",", errors)
@@ -1808,7 +1848,7 @@ namespace SIL.Transcriber.Services
                     Status = startIndex == "0/0" ? HttpStatusCode.OK : HttpStatusCode.PartialContent,
                     ContentType = "application/itf",
                     Startindex = startIndex
-                };
+                });
         }
 
         public async Task<Fileresponse> ImportSyncFileAsync(int projectId, string sFile, int start)
@@ -1818,7 +1858,8 @@ namespace SIL.Transcriber.Services
             if (response.FileStream == null)
                 return FileNotFound(sFile);
             ZipArchive archive = new(response.FileStream);
-            return await ProcessSyncFileAsync(archive, projectId, sFile, start, dtBail);
+            syncUpload = sFile;
+            return SyncUploadDone(sFile, await ProcessSyncFileAsync(archive, projectId, sFile, start, dtBail));
         }
         //DEPRECATED!!
         public async Task<Fileresponse> ImportCopyFileAsyncDeprecated(bool neworg, string sFile)
@@ -2485,6 +2526,10 @@ namespace SIL.Transcriber.Services
                 if (rejected != null)
                     return rejected;
             }
+            syncArchive = archive;
+            syncFileHasProject = ReadFileProject(archive) != null;
+            syncFilePlan = 0;
+            syncAliasKey = SyncAliasKey(syncUpload ?? sFile);
             string? clientFingerprint = HttpContext?.GetFP(); //the import saves as SyncOrigin - put the client's back after
             try
             {
@@ -2539,7 +2584,7 @@ namespace SIL.Transcriber.Services
                     complete = UpdateOfflineIds(cleanupOnly ? DateTime.MaxValue : dtBail, planId);
                     //a call that runs out of time comes back here (start stays past the steps) for the sections left
                     if (complete)
-                        complete = await SyncPropagateSectionsAsync(archive, dtBail, cleanupOnly);
+                        complete = await SyncPropagateSectionsAsync(archive, dtBail, cleanupOnly, report);
                 }
 
                 _ = report.RemoveAll(s => s.Length == 0);

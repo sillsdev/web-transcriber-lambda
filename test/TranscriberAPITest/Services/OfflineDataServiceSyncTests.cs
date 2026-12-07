@@ -78,6 +78,7 @@ public partial class OfflineDataServiceTests
             ((OfflineDataService)service).CheckSectionPublish = (section, before) => Task.FromResult(false);
             ((OfflineDataService)service).PublishBibleTitles = bible => Task.CompletedTask;
             ((OfflineDataService)service).PublishTitle = mediafileId => Task.CompletedTask;
+            ((OfflineDataService)service).PublishSharedResourceTitle = sr => Task.CompletedTask;
             setup?.Invoke((OfflineDataService)service);
             Fileresponse fr = await service.ImportSyncFileAsync(projectId, name, start);
             responses.Add(fr);

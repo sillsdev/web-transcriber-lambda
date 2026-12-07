@@ -82,6 +82,12 @@ namespace SIL.Transcriber.Services
         //rows found or added this request, by offline id - a row added in this batch has no id until it's saved
         private readonly Dictionary<string, BaseModel> syncRowsByOfflineId = [];
         private readonly Dictionary<string, bool> syncRowExists = [];
+        //the file being imported: its plan scopes recording offline ids (online, the same offline id may be in
+        //another plan), and its upload keeps the offline ids matched to existing rows (see SyncFindEquivalent)
+        private ZipArchive? syncArchive;
+        private bool syncFileHasProject;
+        private int syncFilePlan;
+        private string syncAliasKey = "";
         private readonly List<Mediafile> syncToPublish = [];
         private readonly List<Invitation> syncToInvite = [];
         //sections and bibles added or changed, with the section as it was before (online publishing compares them)
@@ -97,6 +103,11 @@ namespace SIL.Transcriber.Services
         public Func<Bible, Task>? PublishBibleTitles { get; set; }
         //what saving a graphic online publishes: the title recording it belongs to
         public Func<int, Task>? PublishTitle { get; set; }
+        //what saving a shared resource online publishes: its title recording
+        public Func<Sharedresource, Task>? PublishSharedResourceTitle { get; set; }
+
+        private Task SyncPublishSharedResourceTitle(Sharedresource sr) =>
+            PublishSharedResourceTitle != null ? PublishSharedResourceTitle(sr) : SharedResourceRepository.PublishTitle(sr);
 
         private async Task SyncPublishTitleAsync(int mediafileId)
         {
@@ -169,7 +180,7 @@ namespace SIL.Transcriber.Services
         //to their recordings, as saving them online does - now that their new passages and recordings are there.
         //Each section is saved as it's done (Propagate taken out), so a call that runs out of time leaves only the
         //rest marked. Returns false when there wasn't time for them all - a call with nothing else to do does one.
-        private async Task<bool> SyncPropagateSectionsAsync(ZipArchive archive, DateTime dtBail, bool nothingElseDone)
+        private async Task<bool> SyncPropagateSectionsAsync(ZipArchive archive, DateTime dtBail, bool nothingElseDone, List<string> report)
         {
             ZipArchiveEntry? entry = SyncDataEntries(archive).FirstOrDefault(e => SyncTableName(e) == Tables.Sections);
             if (entry == null)
@@ -197,7 +208,9 @@ namespace SIL.Transcriber.Services
                 }
                 catch (Exception ex)
                 {
+                    //it stays marked to propagate - the client is told, and saving the section online tries again
                     Logger.LogError(ex, "Sync import: publishing section {Id} failed", section.Id);
+                    report.Add(SyncFailedReport(section, "it couldn't be published"));
                 }
             }
             return true;
@@ -207,6 +220,11 @@ namespace SIL.Transcriber.Services
         //changes report's other entries are {type, online, imported}. The reason never holds a link (signed urls).
         private static string SyncRejectedReport(ResourceType rt, string? id, string reason) =>
             JsonSerializer.Serialize(new { type = rt.PublicName, id, rejected = reason });
+
+        //a report entry for a row that went in but whose online follow-up (publishing) failed:
+        //{type, id (the server's - the row is saved, the client gets it in its next pull), failed (why)}
+        private string SyncFailedReport(BaseModel row, string reason) =>
+            JsonSerializer.Serialize(new { type = _resourceGraph.GetResourceType(row.GetType()).PublicName, id = row.Id.ToString(), failed = reason });
 
         private Task<bool> SyncCheckSectionPublish(Section section, Section before) =>
             CheckSectionPublish != null ? CheckSectionPublish(section, before) : SectionRepository.CheckPublish(section, before);
@@ -252,17 +270,40 @@ namespace SIL.Transcriber.Services
 
         private T? SyncQueryByOfflineId<T>(string offlineId) where T : BaseModel
         {
+            IQueryable<T> query = dbContext.Set<T>().Where(x => x.OfflineId == offlineId);
+            //a recording's offline id is unique in its plan, not everywhere - as online (plan, offline id)
+            if (query is IQueryable<Mediafile> media && SyncMediaPlan() is int plan)
+                query = (IQueryable<T>)(object)media.Where(m => m.PlanId == plan);
             //a live row wins over an archived one with the same offline id
-            List<T> rows = [.. dbContext.Set<T>().Where(x => x.OfflineId == offlineId).OrderBy(x => x.Id)];
+            List<T> rows = [.. query.OrderBy(x => x.Id)];
             return rows.OrderBy(x => x is IArchive a && a.Archived).FirstOrDefault();
         }
 
+        //the plan the file's recordings are in - null for a file without a project (organization rows only);
+        //0 until the file's plan is on the server (a new project: none of its recordings are there yet either)
+        private int? SyncMediaPlan()
+        {
+            if (!syncFileHasProject || syncArchive == null)
+                return null;
+            if (syncFilePlan <= 0)
+                syncFilePlan = SyncFilePlanId(syncArchive);
+            return syncFilePlan;
+        }
+
+        //what a row found by its offline id is kept under for the rest of the request
+        private string SyncOfflineKey(Type type, string offlineId) =>
+            type == typeof(Mediafile) && SyncMediaPlan() is int plan ? $"{type.Name}|{plan}|{offlineId}" : SyncKey(type, offlineId);
+
         private BaseModel? SyncFindByOfflineId(Type type, string offlineId)
         {
-            string key = SyncKey(type, offlineId);
+            string key = SyncOfflineKey(type, offlineId);
             if (syncRowsByOfflineId.TryGetValue(key, out BaseModel? row))
                 return row;
             row = (BaseModel?)SyncFindByOfflineIdMethod.MakeGenericMethod(type).Invoke(this, [offlineId]);
+            //matched to an existing row that has since been given another of the client's offline ids
+            if (row == null && syncAliasKey != ""
+                && GetCopiedId(NormalizeTableName(type.Name), syncAliasKey, offlineId) is int aliasId)
+                row = (BaseModel?)dbContext.Find(type, aliasId);
             if (row != null)
                 syncRowsByOfflineId[key] = row;
             return row;
@@ -575,7 +616,7 @@ namespace SIL.Transcriber.Services
         private void SyncAfterUpdate(BaseModel row, List<string> changed, BaseModel? before = null)
         {
             //a delete publishes nothing online
-            if (row is Section or Bible or Graphic && row is IArchive { Archived: false })
+            if (row is Section or Bible or Graphic or Sharedresource && row is IArchive { Archived: false })
                 syncToCheckPublish.Add((row, before));
             switch (row)
             {
@@ -649,7 +690,7 @@ namespace SIL.Transcriber.Services
                 await entry.ReloadAsync();
         }
 
-        private async Task SyncSaveAsync()
+        private async Task SyncSaveAsync(List<string> report)
         {
             await SyncSaveChangesAsync();
             foreach (Mediafile m in syncToPublish)
@@ -661,6 +702,7 @@ namespace SIL.Transcriber.Services
                 catch (Exception ex)
                 {
                     Logger.LogError(ex, "Sync import: publishing mediafile {Id} failed", m.Id);
+                    report.Add(SyncFailedReport(m, "it couldn't be published"));
                 }
             }
             syncToPublish.Clear();
@@ -689,10 +731,13 @@ namespace SIL.Transcriber.Services
                         await SyncPublishBibleTitles(bible);
                     else if (row is Graphic { MediafileId: > 0 } graphic)
                         await SyncPublishTitleAsync(graphic.MediafileId.Value);
+                    else if (row is Sharedresource { TitleMediafileId: > 0 } sr)
+                        await SyncPublishSharedResourceTitle(sr);
                 }
                 catch (Exception ex)
                 {
                     Logger.LogError(ex, "Sync import: publishing {Type} {Id} failed", row.GetType().Name, row.Id);
+                    report.Add(SyncFailedReport(row, "it couldn't be published"));
                 }
             }
             if (resave)
@@ -794,7 +839,7 @@ namespace SIL.Transcriber.Services
             {
                 if (DateTime.Now > dtBail && ix > startId) //at least do one
                 {
-                    await SyncSaveAsync();
+                    await SyncSaveAsync(report);
                     return ix;
                 }
                 ResourceObject ro = lst[ix];
@@ -812,7 +857,7 @@ namespace SIL.Transcriber.Services
                         if (linked.Count > 0)
                         {
                             existing.DateUpdated = DateTime.UtcNow;
-                            if (existing is Section or Bible or Graphic) //ex. a title recording that came later in the file
+                            if (existing is Section or Bible or Graphic or Sharedresource) //ex. a title recording that came later in the file
                                 syncToCheckPublish.Add((existing, before));
                             pending++;
                         }
@@ -846,9 +891,13 @@ namespace SIL.Transcriber.Services
                         if (!string.IsNullOrEmpty(ro.Id))
                         {
                             //saved with it, so a resumed import still finds it under the client's id. Another client's
-                            //offline id it may have had isn't needed: that client knows the row by its id now
+                            //offline id it may have had isn't needed: that client knows the row by its id now.
+                            //Two of this file's rows may match one row: each id is also kept for the upload, so a
+                            //resume finds the row under either (only the last can be its OfflineId)
                             same.OfflineId = ro.Id;
-                            syncRowsByOfflineId[SyncKey(type, ro.Id)] = same;
+                            syncRowsByOfflineId[SyncOfflineKey(type, ro.Id)] = same;
+                            if (syncAliasKey != "")
+                                SaveId(NormalizeTableName(type.Name), ro.Id, same.Id, syncAliasKey, false);
                         }
                         await SyncUpdateAsync(same, ro, rt, et, false, sourceDate, report, currentUser);
                         pending++;
@@ -887,18 +936,18 @@ namespace SIL.Transcriber.Services
                     if (row is Section or Bible)
                         syncToCheckPublish.Add((row, row is Section ? new Section() : null)); //as an online create
                     if (!string.IsNullOrEmpty(ro.Id))
-                        syncRowsByOfflineId[SyncKey(type, ro.Id)] = row;
+                        syncRowsByOfflineId[SyncOfflineKey(type, ro.Id)] = row;
                     pending++;
                 }
                 //recordings and invitations are saved one at a time: each one's file is already in S3, or its email is
                 //sent as soon as it's saved - so a resumed import never sends it again
                 if (pending >= DataChunkSize || (pending > 0 && (type == typeof(Mediafile) || type == typeof(Invitation))))
                 {
-                    await SyncSaveAsync();
+                    await SyncSaveAsync(report);
                     pending = 0;
                 }
             }
-            await SyncSaveAsync();
+            await SyncSaveAsync(report);
             return -1;
         }
 

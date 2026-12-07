@@ -387,6 +387,11 @@ namespace SIL.Transcriber.Services
             {
                 throw new LinkNotAllowedException(url, "it took too long to fetch");
             }
+            catch (HttpRequestException)
+            {
+                //its message may hold the url - a signed url grants access to the file
+                throw new LinkNotAllowedException(url, "its server couldn't be reached");
+            }
         }
 
         private async Task<string> LinkToS3(string url, string folder, CancellationToken cancel)
@@ -409,7 +414,9 @@ namespace SIL.Transcriber.Services
                     uri = next;
                     continue;
                 }
-                _ = response.EnsureSuccessStatusCode();
+                //ex. 403 for an expired signed url
+                if (!response.IsSuccessStatusCode)
+                    throw new LinkNotAllowedException(url, $"its server answered {(int)response.StatusCode}");
                 if (response.Content.Headers.ContentLength > MaxLinkBytes)
                     throw new LinkNotAllowedException(url, "the file is too large");
                 using Stream responseStream = await response.Content.ReadAsStreamAsync(cancel);
