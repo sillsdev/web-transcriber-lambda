@@ -12,6 +12,7 @@ using SIL.Transcriber.Repositories;
 using SIL.Transcriber.Serializers;
 using SIL.Transcriber.Services;
 using SIL.Transcriber.Services.Contracts;
+using SIL.Transcriber.Utility;
 using System.IO.Compression;
 using System.Net;
 using Xunit;
@@ -554,7 +555,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage sourcePassage = new()
         {
@@ -1049,13 +1050,17 @@ public partial class OfflineDataServiceTests
         Assert.Equal(53, (int)Call("SyncFilePlanId")!);           // but the rows' plan is still found
     }
 
-    private static ServiceProvider BuildServiceProvider(string databaseName)
+    private static ServiceProvider BuildServiceProvider(string databaseName, SlugTrigger? slugTrigger = null)
     {
         ServiceCollection services = new();
         services.AddLogging();
         services.AddHttpContextAccessor();
         services.AddSingleton<ICurrentUserContext, FakeCurrentUserContext>();
-        services.AddDbContext<AppDbContext>(options => options.UseInMemoryDatabase(databaseName));
+        services.AddDbContext<AppDbContext>(options => {
+            options.UseInMemoryDatabase(databaseName);
+            if (slugTrigger != null)
+                options.AddInterceptors(slugTrigger);
+        });
         services.AddScoped<AppDbContextResolver>();
         services.AddJsonApi<AppDbContext>(
             options => {
@@ -1077,7 +1082,9 @@ public partial class OfflineDataServiceTests
         services.RegisterServices();
         services.AddSingleton<IS3Service, FakeS3Service>();
         services.AddSingleton<ISQSService, FakeSqsService>();
-        return services.BuildServiceProvider();
+        ServiceProvider provider = services.BuildServiceProvider();
+        slugTrigger?.Provider = provider;
+        return provider;
     }
 
     private static void SeedLookupData(AppDbContext dbContext)
@@ -1191,7 +1198,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage mainPassage = new()
         {
@@ -1423,7 +1430,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Passage passage = new()
         {
@@ -1566,7 +1573,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         List<Passage> sourcePassages = [];
         List<Sharedresource> sharedResources = [];
@@ -1661,7 +1668,7 @@ public partial class OfflineDataServiceTests
                 Level = 1,
                 Published = true,
                 State = "assigned",
-                PublishTo = "{}"
+                PublishTo = PublishDestinations.None
             });
         }
 
@@ -1719,7 +1726,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory globalCategory = new()
         {
@@ -1796,7 +1803,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory reusedSharedCategory = new()
         {
@@ -1933,7 +1940,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}"
+            PublishTo = PublishDestinations.None
         };
         Artifactcategory supportingCategory = new()
         {
@@ -2040,7 +2047,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = SourceSectionId
         };
         dbContext.Sections.Add(section);
@@ -2116,7 +2123,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = SourceSectionId
         };
         dbContext.Sections.Add(section);
@@ -2192,7 +2199,7 @@ public partial class OfflineDataServiceTests
             Level = 1,
             Published = true,
             State = "assigned",
-            PublishTo = "{}",
+            PublishTo = PublishDestinations.None,
             OfflineId = BatchSectionBaseId.ToString()
         };
         dbContext.Sections.Add(section);
@@ -2355,7 +2362,13 @@ public partial class OfflineDataServiceTests
         public string SendBBResourceMessage(string filesetId, string book, int chapter, int? psgId, int sectionId, int planId, string lang, string desc, int startverse, int endverse, int seq, int artifactTypeId, int? artifactCategoryId, int orgWorkflowStepId, string token) => string.Empty;
         public string SendBBGeneralMessage(string filesetId, string? codec, string book, int chapter, int planId, string lang, string desc, int artifactTypeId, int? artifactCategoryId, string token) => string.Empty;
         public string SendExportMessage(int projectId, string folder, string ptfFile, int start) => string.Empty;
-        public string SendMessage(string url, string body, string? deDup, string? groupId) => string.Empty;
+        //publish messages are queued with SendMessage
+        public List<(string Url, string Body, string? GroupId)> Queued { get; } = [];
+        public string SendMessage(string url, string body, string? deDup, string? groupId)
+        {
+            Queued.Add((url, body, groupId));
+            return string.Empty;
+        }
         public string ResolveQueueUrl(string url) => url;
         public Task<string> ResolveQueueUrlAsync(string url) => Task.FromResult(url);
         //what SendMessageAsync does: a message id, "error" (SQS rejected it), or throw (outcome unknown)
@@ -2432,7 +2445,7 @@ public partial class OfflineDataServiceTests
         Mediafile rejected = Assert.Single(Chapters(provider));
         Assert.True(rejected.Archived);
         Assert.False(rejected.ReadyToShare);
-        Assert.Equal("{}", rejected.PublishTo);
+        Assert.Equal(PublishDestinations.None, rejected.PublishTo);
         Assert.Null(rejected.PublishedAs);
 
         // the same request, sent successfully, is a public chapter - so the rejection above really undid a publication
@@ -2625,7 +2638,7 @@ public partial class OfflineDataServiceTests
             stream.Position = 0;
             stream.CopyTo(copy);
             _objects[$"{folder}/{fileName}"] = copy.ToArray();
-            return Task.FromResult(new S3Response { Status = HttpStatusCode.OK, Message = fileName });
+            return Task.FromResult(new S3Response { Status = HttpStatusCode.OK, Message = fileName, FileURL = $"https://s3/{folder}/{fileName}" });
         }
         public Task<S3Response> CopyFile(string fileName, string newFileName, string folder = "", string newFolder = "")
         {

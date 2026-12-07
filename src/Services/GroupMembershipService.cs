@@ -48,7 +48,7 @@ namespace SIL.Transcriber.Services
                 .Include(gm => gm.Group)
                 .Include(gm => gm.Role)
                 .Include(gm => gm.LastModifiedByUser)
-                .Where(gm => gm.GroupId == entity.Group.Id && gm.UserId == entity.User.Id)
+                .Where(Same(entity.Group.Id, entity.User.Id))
                 .FirstOrDefault();
             if (newEntity == null)
                 newEntity = await base.CreateAsync(entity, cancellationToken);
@@ -63,13 +63,22 @@ namespace SIL.Transcriber.Services
             return newEntity;
         }
 
+        //a user's membership in a group is only made once - online, and from a sync file
+        public static System.Linq.Expressions.Expression<Func<Groupmembership, bool>> Same(int groupId, int userId) =>
+            gm => gm.GroupId == groupId && gm.UserId == userId;
+
         public Groupmembership? JoinGroup(int UserId, int groupId, RoleName groupRole)
+        {
+            return JoinGroup(dbContext, HttpContext, UserId, groupId, groupRole);
+        }
+
+        public static Groupmembership? JoinGroup(AppDbContext dbContext, HttpContext? HttpContext, int UserId, int groupId, RoleName groupRole)
         {
             Group? group = dbContext.Groups.Where(g => g.Id == groupId).FirstOrDefault();
             if (group?.Archived ?? true)
                 return null;
             Groupmembership? groupmembership = dbContext.Groupmemberships
-                .Where(gm => gm.GroupId == groupId && gm.UserId == UserId)
+                .Where(Same(groupId, UserId))
                 .FirstOrDefault();
             if (groupmembership == null)
             {

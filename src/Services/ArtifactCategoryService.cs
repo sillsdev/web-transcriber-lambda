@@ -31,6 +31,14 @@ namespace SIL.Transcriber.Services
             repository
             )
     {
+        //an org's category is only made once - online, and from a sync file
+        public static System.Linq.Expressions.Expression<Func<Artifactcategory, bool>> Same(int orgId, Artifactcategory entity) =>
+            ac => ac.OrganizationId == orgId &&
+                        ac.Categoryname == entity.Categoryname &&
+                        ac.Note == entity.Note &&
+                        ac.Discussion == entity.Discussion &&
+                        ac.Resource == entity.Resource;
+
         public override async Task<Artifactcategory?> CreateAsync(
                                     Artifactcategory entity,
                                     CancellationToken cancellationToken)
@@ -39,11 +47,7 @@ namespace SIL.Transcriber.Services
             {
                 Artifactcategory? newEntity = Repo.Get()
                 .Include(ac => ac.Organization)
-                .Where(ac => ac.OrganizationId == entity.Organization.Id &&
-                        ac.Categoryname == entity.Categoryname &&
-                        ac.Note == entity.Note &&
-                        ac.Discussion == entity.Discussion &&
-                        ac.Resource == entity.Resource)
+                .Where(Same(entity.Organization.Id, entity))
                 .FirstOrDefault();
 
                 if (newEntity != null)

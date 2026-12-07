@@ -43,7 +43,16 @@ namespace SIL.Transcriber.Services
         {
             return ((OrganizationRepository)Repo).AnyPublished(id);
         }
+        //a user's membership in an org is only made once - joining online, and from a sync file
+        public static System.Linq.Expressions.Expression<Func<Organizationmembership, bool>> SameMembership(int orgId, int userId) =>
+            om => om.OrganizationId == orgId && om.UserId == userId;
+
         public void JoinOrg(Organization entity, User user, RoleName orgRole, RoleName groupRole)
+        {
+            JoinOrg(dbContext, HttpContext, entity, user, orgRole, groupRole);
+        }
+
+        public static void JoinOrg(AppDbContext dbContext, HttpContext? HttpContext, Organization entity, User user, RoleName orgRole, RoleName groupRole)
         {
             Group? allGroup = dbContext.Groups
                 .Where(g => g.AllUsers && g.OwnerId == entity.Id)
@@ -51,7 +60,7 @@ namespace SIL.Transcriber.Services
 
             HttpContext?.SetFP("api join org");
             Organizationmembership? membership = dbContext.Organizationmemberships
-                .Where(om => om.OrganizationId == entity.Id && om.UserId == user.Id)
+                .Where(SameMembership(entity.Id, user.Id))
                 .FirstOrDefault();
             if (user == null)
                 return;
@@ -80,7 +89,7 @@ namespace SIL.Transcriber.Services
             }
             if (allGroup != null)
             {
-                _ = GroupMembershipService.JoinGroup(user.Id, allGroup.Id, groupRole);
+                _ = GroupMembershipService.JoinGroup(dbContext, HttpContext, user.Id, allGroup.Id, groupRole);
             }
         }
     }

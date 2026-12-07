@@ -31,7 +31,7 @@ namespace SIL.Transcriber.Repositories
         private readonly OrganizationRepository OrganizationRepository = organizationRepository;
         readonly private MediafileRepository MediafileRepository = mediafileRepository;
 
-        private async Task PublishTitles(Bible bible)
+        public async Task PublishTitles(Bible bible)
         {
             if (bible.IsoMediafile != null)
                 await MediafileRepository.PublishTitle((int)bible.IsoMediafile.Id, bible);

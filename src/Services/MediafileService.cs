@@ -280,8 +280,7 @@ namespace SIL.Transcriber.Services
         //this is not called from within apm.  This is a testing/fixing method.
         public async Task<Mediafile?> PublishM(int id)
         {
-            string p = "{\"Public\": \"true\"}";
-            return await Publish(id, p);
+            return await Publish(id, PublishDestinations.Public);
         }
         public async Task<Mediafile?> Publish(Mediafile m, string publishTo)
         {
@@ -360,20 +359,93 @@ namespace SIL.Transcriber.Services
             _ = await base.UpdateArchivedAsync(id, p, new CancellationToken());
             return p;
         }
-        protected async Task<string> UrlToS3(string url, string folder)
+        //the only places a linked recording's file is fetched from: the url comes from the client (or a sync file),
+        //so anywhere else is refused rather than letting a user make the server fetch internal or arbitrary addresses
+        //FaithBridge AI audio: its api hands back signed urls on its own S3 bucket
+        public static readonly string[] LinkHosts = ["faithbridge-media.s3.amazonaws.com", "faithbridge.multilingualai.com"];
+        public const long MaxLinkBytes = 200L * 1024 * 1024;
+        private const int MaxLinkRedirects = 5;
+        //replaceable so tests can answer the requests
+        public HttpMessageHandler? LinkHandler { get; set; }
+        //the whole fetch, the file included - inside the API's 29 seconds, with time left to save it
+        public TimeSpan LinkTimeout { get; set; } = TimeSpan.FromSeconds(20);
+
+        public static bool IsAllowedLink(Uri? uri) =>
+            uri is { IsAbsoluteUri: true } && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
+            && string.IsNullOrEmpty(uri.UserInfo)
+            && LinkHosts.Contains(uri.IdnHost, StringComparer.OrdinalIgnoreCase);
+
+        //copies the linked file into S3 - redirects are followed only to allowed hosts, and the size and time are capped
+        private async Task<string> LinkToS3(string url, string folder)
         {
-            HttpClient Client = new();
-            Uri uri = new (url);
-            string fileName = Path.GetFileName(uri.LocalPath);
-            using Stream responseStream = await Client.GetStreamAsync(uri);
-            using MemoryStream tempFile = new();
-
-            await responseStream.CopyToAsync(tempFile);
-            tempFile.Seek(0, SeekOrigin.Begin);
-
-            S3Response s3 = await S3service.UploadFileAsync(tempFile, true, fileName, folder);
-            return s3.Status == HttpStatusCode.OK ? s3.Message : throw new Exception($"Error uploading to S3: {s3.Message}");
+            using CancellationTokenSource deadline = new(LinkTimeout);
+            try
+            {
+                return await LinkToS3(url, folder, deadline.Token);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                throw new LinkNotAllowedException(url, "it took too long to fetch");
+            }
+            catch (HttpRequestException)
+            {
+                //its message may hold the url - a signed url grants access to the file
+                throw new LinkNotAllowedException(url, "its server couldn't be reached");
+            }
         }
+
+        private async Task<string> LinkToS3(string url, string folder, CancellationToken cancel)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsAllowedLink(uri))
+                throw new LinkNotAllowedException(url, "its host isn't one recordings are fetched from");
+            string fileName = Path.GetFileName(uri.LocalPath);
+            using HttpClient client = new(LinkHandler ?? new HttpClientHandler { AllowAutoRedirect = false }, LinkHandler == null)
+            {
+                Timeout = Timeout.InfiniteTimeSpan //the deadline covers it
+            };
+            for (int redirects = 0; ; redirects++)
+            {
+                using HttpResponseMessage response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancel);
+                if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location != null)
+                {
+                    Uri next = new(uri, response.Headers.Location);
+                    if (redirects >= MaxLinkRedirects || !IsAllowedLink(next))
+                        throw new LinkNotAllowedException(url, "it redirects somewhere recordings aren't fetched from");
+                    uri = next;
+                    continue;
+                }
+                //ex. 403 for an expired signed url
+                if (!response.IsSuccessStatusCode)
+                    throw new LinkNotAllowedException(url, $"its server answered {(int)response.StatusCode}");
+                if (response.Content.Headers.ContentLength > MaxLinkBytes)
+                    throw new LinkNotAllowedException(url, "the file is too large");
+                using Stream responseStream = await response.Content.ReadAsStreamAsync(cancel);
+                using MemoryStream tempFile = new();
+                byte[] buffer = new byte[81920];
+                int read;
+                while ((read = await responseStream.ReadAsync(buffer, cancel)) > 0)
+                {
+                    if (tempFile.Length + read > MaxLinkBytes)
+                        throw new LinkNotAllowedException(url, "the file is too large");
+                    tempFile.Write(buffer, 0, read);
+                }
+                tempFile.Seek(0, SeekOrigin.Begin);
+                S3Response s3 = await S3service.UploadFileAsync(tempFile, true, fileName, folder);
+                return s3.Status == HttpStatusCode.OK ? s3.Message : throw new Exception($"Error uploading to S3: {s3.Message}");
+            }
+        }
+        //a recording whose file is at a url (FaithBridge AI audio) is copied into the plan's folder - online, and
+        //from a sync file. false: it isn't one. LinkNotAllowedException: the url isn't one we fetch
+        public async Task<bool> FetchS3LinkAsync(Mediafile resource)
+        {
+            if (!(resource.ContentType?.Contains("s3link") ?? false))
+                return false;
+            resource.S3File = await LinkToS3(resource.OriginalFile ?? "", DirectoryName(resource));
+            resource.EafUrl = "Generated By AI";
+            resource.ContentType = resource.ContentType[..^"/s3Link".Length]; //remove the s3Link from end
+            return true;
+        }
+
         public override async Task<Mediafile?> CreateAsync(
             Mediafile resource,
             CancellationToken cancellationToken
@@ -389,12 +461,8 @@ namespace SIL.Transcriber.Services
             //but then capture it in the repository before it gets lost
             if (!resource.ContentType?.StartsWith("text") ?? true)
             {
-                if (resource.ContentType?.Contains("s3link") ?? false)
-                {
-                    resource.S3File = await UrlToS3(resource.OriginalFile ?? "", DirectoryName(resource));
-                    resource.EafUrl = "Generated By AI";
-                    resource.ContentType = resource.ContentType[..^"/s3Link".Length]; //remove the s3Link from end
-                }
+                if (await FetchS3LinkAsync(resource))
+                { }
                 else if (string.IsNullOrEmpty(resource.S3File))
                 {
                     resource.S3File = GetNewFileNameAsync(resource).Result;

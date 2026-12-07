@@ -40,7 +40,7 @@ namespace SIL.Transcriber
         // This method gets called by the runtime. Use this method to configure the HTTP request pipeline.
         public void Configure(
             IApplicationBuilder app,
-            //IWebHostEnvironment env,
+            IWebHostEnvironment env,
             ILoggerFactory loggerFactory
         )
         {
@@ -48,8 +48,8 @@ namespace SIL.Transcriber
             //{
             //always do what it will do in production
             // _ = app.UseDeveloperExceptionPage();
-            // only expose Swagger on local runs, not on any deployed Lambda stage
-            if (Environment.GetEnvironmentVariable("AWS_LAMBDA_FUNCTION_NAME") is null)
+            // expose Swagger locally and in development deployments
+            if (env.IsDevelopment() || Environment.GetEnvironmentVariable("AWS_LAMBDA_FUNCTION_NAME") is null)
             {
                 _ = app.UseSwagger();
                 _ = app.UseSwaggerUI();
