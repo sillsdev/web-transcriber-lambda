@@ -4765,15 +4765,28 @@ namespace SIL.Transcriber.Services
                             if (orgid == 0)
                                 throw new Exception("No Org in ArtifactCategory");
                             sourceArtifactCategories = [];
+                            IdMap globalCategoryMap = [];
                             foreach (ResourceObject ro in lst)
                             {
                                 if (!string.IsNullOrEmpty(ro.Id))
                                     sourceArtifactCategories[ro.Id] = ro;
                                 Artifactcategory category = ResourceObjectToResource(ro, new Artifactcategory(), mapKey);
+                                //global (no org in the file - an unmapped org also comes out null, so check the file's own value):
+                                //ids differ between databases, so map by name to this database's global. Without one, -1 leaves
+                                //references empty rather than falling back to whatever row here has the file's id.
+                                if (!string.IsNullOrEmpty(ro.Id) && GetRelationshipOrAttributeId<Artifactcategory>(ro, "organization", "organization-id", "organizationId") == "")
+                                {
+                                    string categoryName = category.Categoryname ?? "";
+                                    globalCategoryMap[ro.Id] = dbContext.Artifactcategorys
+                                        .Where(c => c.OrganizationId == null && c.Categoryname == categoryName)
+                                        .OrderBy(c => c.Archived).Select(c => c.Id).FirstOrDefault() is int globalId && globalId > 0 ? globalId : -1;
+                                    continue;
+                                }
                                 if (category.OrganizationId != orgid)
                                     continue;
                                 ac.Add(category);
                             }
+                            SaveMap(globalCategoryMap, name, mapKey);
                             SaveMap(CopyArtifactCategorys(ac, orgid), name, mapKey);
                             break;
 
