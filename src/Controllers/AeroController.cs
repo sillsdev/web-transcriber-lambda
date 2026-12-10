@@ -24,6 +24,26 @@ public class AeroController(AeroService service, ILoggerFactory loggerFactory, I
             ? StatusCode((int)httpEx.StatusCode.Value, ex.Message)
             : StatusCode(500, ex.Message);
     }
+    /// <summary>
+    /// Poll an audio task and, once it succeeded, add a signed link to the result saved in S3.
+    /// </summary>
+    private async Task<IActionResult> CheckAudioTask(string taskId,
+        Func<string, string, string, Task<AudioTaskStatusResponse>> check, string context)
+    {
+        string outputFile = taskId + ".wav";
+        try
+        {
+            AudioTaskStatusResponse status = await check(taskId, outputFile, "AI");
+            if (!status.Uploaded)
+                return Ok(status);
+            Models.S3Response url = _s3.SignedUrlForGet(outputFile, "AI", "audio/wav");
+            return Ok(status with { Message = url.Message });
+        }
+        catch (Exception ex)
+        {
+            return HandleError(ex, context);
+        }
+    }
     #region NoiseRemoval
     /// <summary>
     /// send uploaded audio to send on to aero noise removal
@@ -78,26 +98,12 @@ public class AeroController(AeroService service, ILoggerFactory loggerFactory, I
     /// check to see if noise removal task is complete - save result to s3 file
     /// </summary>
     /// <param name="taskId">taskId from noiseremoval call</param>
-    /// <returns>null if not done or a link to an S3 File</returns>
+    /// <returns>the task's state and progress; message is a link to the S3 file once it succeeded</returns>
     [AllowAnonymous]
     [HttpGet("noiseremoval/s3/{taskId}")]
     public async Task<IActionResult> CheckNRFile([FromRoute] string taskId)
     {
-        string outputFile = taskId + ".wav";
-        try
-        {
-            string? response = await _service.NoiseRemovalStatus(taskId, outputFile, "AI");
-            if (response == null)
-                return Ok(null);
-
-            // success
-            Models.S3Response url = _s3.SignedUrlForGet(outputFile, "AI", "audio/wav");
-            return Ok(url);
-        }
-        catch (Exception ex)
-        {
-            return HandleError(ex, nameof(CheckNRFile));
-        }
+        return await CheckAudioTask(taskId, _service.NoiseRemovalStatus, nameof(CheckNRFile));
     }
     #endregion
     #region VoiceConversion
@@ -130,26 +136,12 @@ public class AeroController(AeroService service, ILoggerFactory loggerFactory, I
     /// check to see if voice conversion task is complete - save result to s3 file
     /// </summary>
     /// <param name="taskId">taskId from voice conversion call</param>
-    /// <returns>null if not done or a link to an S3 File</returns>
+    /// <returns>the task's state and progress; message is a link to the S3 file once it succeeded</returns>
     [AllowAnonymous]
     [HttpGet("voiceconversion/s3/{taskId}")]
     public async Task<IActionResult> CheckVCFile([FromRoute] string taskId)
     {
-        string outputFile = taskId + ".wav";
-        try
-        {
-            string? response = await _service.VoiceConversionStatus(taskId, outputFile, "AI");
-            if (response == null)
-                return Ok(null);
-
-            // success
-            Models.S3Response url = _s3.SignedUrlForGet(outputFile, "AI", "audio/wav");
-            return Ok(url);
-        }
-        catch (Exception ex)
-        {
-            return HandleError(ex, nameof(CheckVCFile));
-        }
+        return await CheckAudioTask(taskId, _service.VoiceConversionStatus, nameof(CheckVCFile));
     }
     #endregion
     #region Transcription
@@ -366,26 +358,12 @@ public class AeroController(AeroService service, ILoggerFactory loggerFactory, I
     /// check to see if audio infilling task is complete - save result to s3 file
     /// </summary>
     /// <param name="taskId">taskId from infilling call</param>
-    /// <returns>null if not done or a link to an S3 File</returns>
+    /// <returns>the task's state and progress; message is a link to the S3 file once it succeeded</returns>
     [AllowAnonymous]
     [HttpGet("infilling/s3/{taskId}")]
     public async Task<IActionResult> CheckInfillingFile([FromRoute] string taskId)
     {
-        string outputFile = taskId + ".wav";
-        try
-        {
-            string? response = await _service.AudioInfillingStatus(taskId, outputFile, "AI");
-            if (response == null)
-                return Ok(null);
-
-            // success
-            Models.S3Response url = _s3.SignedUrlForGet(outputFile, "AI", "audio/wav");
-            return Ok(url);
-        }
-        catch (Exception ex)
-        {
-            return HandleError(ex, nameof(CheckInfillingFile));
-        }
+        return await CheckAudioTask(taskId, _service.AudioInfillingStatus, nameof(CheckInfillingFile));
     }
     #endregion
 }

@@ -140,30 +140,59 @@ public class AeroService(
     }
 
 
-    public async Task<TaskStatusEnvelope?> NoiseRemovalStatus(string taskId)
+    public async Task<TaskStatusEnvelope> NoiseRemovalStatus(string taskId)
     {
         return await GetStatus(NOISE_REMOVAL, taskId);
     }
-    public async Task<string?> NoiseRemovalStatus(string taskId, string outputFile, string outputFolder)
+    public async Task<AudioTaskStatusResponse> NoiseRemovalStatus(string taskId, string outputFile, string outputFolder)
     {
-        TaskStatusEnvelope? env = await NoiseRemovalStatus(taskId);
-        if (env == null)
-            return null;
+        return await AudioTaskStatus(await NoiseRemovalStatus(taskId), "Noise removal", outputFile, outputFolder);
+    }
+    public record TaskStatusEnvelope(string Task_id, string State, JToken? Result, JToken? Progress, JToken? Error);
 
+    /// <summary>
+    /// Build the status of an audio task (noise removal, voice conversion, infilling) from Aero's
+    /// envelope. While the task runs, the state and progress are passed through. Once it succeeds,
+    /// the audio is copied to outputFolder/outputFile and Uploaded is set; the controller adds the link.
+    /// </summary>
+    private async Task<AudioTaskStatusResponse> AudioTaskStatus(TaskStatusEnvelope env, string label, string outputFile, string outputFolder)
+    {
+        AudioTaskStatusResponse status = new(env.Task_id, env.State, ParseProgress(env.Progress), AeroErrorText(env.Error), null);
         if (!string.Equals(env.State, "SUCCESS", StringComparison.OrdinalIgnoreCase))
-            return null;
+            return status;
 
-        string? audioUrl = env.Result?["audio_url"]?.ToString();
+        string? audioUrl = env.Result?["audio_url"]?.ToString()
+            ?? env.Result?["presigned_audio_url"]?.ToString()
+            ?? env.Result?["url"]?.ToString();
 
         if (string.IsNullOrWhiteSpace(audioUrl))
         {
-            Logger.LogError("Noise removal result missing audio URL [{TaskId}]: {Json}", taskId, env.Result);
-            return null;
+            Logger.LogError("{Label} result missing audio URL [{TaskId}]: {Json}", label, env.Task_id, env.Result);
+            throw new HttpRequestException($"{label} finished without returning audio.");
         }
 
-        return await FetchAndUploadAsync(audioUrl, outputFile, outputFolder);
+        await FetchAndUploadAsync(audioUrl, outputFile, outputFolder);
+        return status with { Uploaded = true };
     }
-    public record TaskStatusEnvelope(string Task_id, string State, JToken? Result, JToken? Progress, JToken? Error);
+
+    private static TranscriptionProgress? ParseProgress(JToken? progress)
+    {
+        if (progress is not JObject obj)
+            return null;
+        int? completed = obj["completed"]?.Type == JTokenType.Integer ? obj["completed"]!.Value<int>() : null;
+        int? total = obj["total"]?.Type == JTokenType.Integer ? obj["total"]!.Value<int>() : null;
+        return completed == null && total == null ? null : new TranscriptionProgress(completed ?? 0, total ?? 0);
+    }
+
+    private static string? AeroErrorText(JToken? error)
+    {
+        if (error == null || error.Type == JTokenType.Null)
+            return null;
+        if (error is JObject obj && obj["message"] != null)
+            return obj["message"]!.ToString();
+        string text = error.ToString();
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
 
     private async Task<TaskStatusEnvelope> GetStatus(string service, string TaskId)
     {
@@ -433,30 +462,13 @@ public class AeroService(
         using StringContent content = new(json, System.Text.Encoding.UTF8, "application/json");
         return await GetResult($"{Domain}/{VOICE_CONVERSION}", content, "task_id");
     }
-    public async Task<TaskStatusEnvelope?> VoiceConversionStatus(string taskId)
+    public async Task<TaskStatusEnvelope> VoiceConversionStatus(string taskId)
     {
         return await GetStatus(VOICE_CONVERSION, taskId);
     }
-    public async Task<string?> VoiceConversionStatus(string taskId, string outputFile, string outputFolder)
+    public async Task<AudioTaskStatusResponse> VoiceConversionStatus(string taskId, string outputFile, string outputFolder)
     {
-        TaskStatusEnvelope? env = await VoiceConversionStatus(taskId);
-        if (env == null)
-            return null;
-
-        if (!string.Equals(env.State, "SUCCESS", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        string? audioUrl = env.Result?["audio_url"]?.ToString()
-            ?? env.Result?["presigned_audio_url"]?.ToString()
-            ?? env.Result?["url"]?.ToString();
-
-        if (string.IsNullOrWhiteSpace(audioUrl))
-        {
-            Logger.LogError("Voice conversion result missing audio URL [{TaskId}]: {Json}", taskId, env.Result);
-            return null;
-        }
-
-        return await FetchAndUploadAsync(audioUrl, outputFile, outputFolder);
+        return await AudioTaskStatus(await VoiceConversionStatus(taskId), "Voice conversion", outputFile, outputFolder);
     }
     /// <summary>
     /// 
@@ -1014,31 +1026,14 @@ public class AeroService(
         return await GetResult($"{Domain}/{AUDIO_INFILLING}", content, "task_id");
     }
 
-    public async Task<TaskStatusEnvelope?> AudioInfillingStatus(string taskId)
+    public async Task<TaskStatusEnvelope> AudioInfillingStatus(string taskId)
     {
         return await GetStatus(AUDIO_INFILLING, taskId);
     }
 
-    public async Task<string?> AudioInfillingStatus(string taskId, string outputFile, string outputFolder)
+    public async Task<AudioTaskStatusResponse> AudioInfillingStatus(string taskId, string outputFile, string outputFolder)
     {
-        TaskStatusEnvelope? env = await AudioInfillingStatus(taskId);
-        if (env == null)
-            return null;
-
-        if (!string.Equals(env.State, "SUCCESS", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        string? audioUrl = env.Result?["audio_url"]?.ToString()
-            ?? env.Result?["presigned_audio_url"]?.ToString()
-            ?? env.Result?["url"]?.ToString();
-
-        if (string.IsNullOrWhiteSpace(audioUrl))
-        {
-            Logger.LogError("Audio infilling result missing audio URL [{TaskId}]: {Json}", taskId, env.Result);
-            return null;
-        }
-
-        return await FetchAndUploadAsync(audioUrl, outputFile, outputFolder);
+        return await AudioTaskStatus(await AudioInfillingStatus(taskId), "Audio infilling", outputFile, outputFolder);
     }
 }
 public class FileUrlRequest
@@ -1091,6 +1086,23 @@ public sealed record TranscriptionStatusItem(
 public sealed record TranscriptionProgress(
     int Completed,
     int Total);
+
+/// <summary>
+/// Poll result for an audio task (noise removal, voice conversion, infilling).
+/// State is Aero's task state (PENDING, STARTED, SUCCESS...). Message is the signed S3 link to the
+/// result audio and is set only once the task succeeded (the name matches the S3 response the
+/// endpoints returned before, so older clients that look only for message keep working).
+/// </summary>
+public sealed record AudioTaskStatusResponse(
+    string TaskId,
+    string State,
+    TranscriptionProgress? Progress,
+    string? Error,
+    string? Message)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Uploaded { get; init; }
+}
 
 public sealed record TranscriptionStatusSegment(
     float Start,

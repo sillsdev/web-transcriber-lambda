@@ -237,6 +237,71 @@ public class AeroServiceTests
         Assert.Equal("earlier later", text);
     }
 
+    [Fact]
+    public async Task AudioTaskStatus_StartedTask_KeepsStateAndProgress()
+    {
+        // What Aero returns for infilling/noise removal/voice conversion while the task is running.
+        JObject status = JObject.Parse("""
+            { "task_id": "355689ef", "state": "STARTED", "result": null,
+              "progress": { "completed": 0, "total": 1 }, "error": null }
+            """);
+
+        AudioTaskStatusResponse response = await InvokeAudioTaskStatus(status);
+
+        Assert.Equal("355689ef", response.TaskId);
+        Assert.Equal("STARTED", response.State);
+        Assert.Equal(new TranscriptionProgress(0, 1), response.Progress);
+        Assert.Null(response.Error);
+        Assert.Null(response.Message);
+        Assert.False(response.Uploaded);
+    }
+
+    [Fact]
+    public async Task AudioTaskStatus_PendingWithoutProgress_HasNoProgress()
+    {
+        JObject status = JObject.Parse("""{ "task_id": "t1", "state": "PENDING" }""");
+
+        AudioTaskStatusResponse response = await InvokeAudioTaskStatus(status);
+
+        Assert.Equal("PENDING", response.State);
+        Assert.Null(response.Progress);
+    }
+
+    [Fact]
+    public async Task AudioTaskStatus_ErrorObject_UsesMessage()
+    {
+        JObject status = JObject.Parse("""
+            { "task_id": "t1", "state": "RETRY", "error": { "message": "worker restarted" } }
+            """);
+
+        AudioTaskStatusResponse response = await InvokeAudioTaskStatus(status);
+
+        Assert.Equal("worker restarted", response.Error);
+    }
+
+    [Fact]
+    public void AudioTaskStatusResponse_SerializesCamelCaseWithoutUploaded()
+    {
+        AudioTaskStatusResponse response = new("t1", "STARTED", new TranscriptionProgress(0, 1), null, null) { Uploaded = true };
+
+        string json = System.Text.Json.JsonSerializer.Serialize(response,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+
+        Assert.Equal("""{"taskId":"t1","state":"STARTED","progress":{"completed":0,"total":1},"error":null,"message":null}""", json);
+    }
+
+    private static async Task<AudioTaskStatusResponse> InvokeAudioTaskStatus(JObject status)
+    {
+        // Tasks that have not succeeded never touch the service's dependencies.
+        AeroService service = (AeroService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AeroService));
+        MethodInfo method = typeof(AeroService).GetMethod("AudioTaskStatus", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new MissingMethodException(typeof(AeroService).FullName, "AudioTaskStatus");
+        AeroService.TaskStatusEnvelope envelope = new(
+            status["task_id"]!.ToString(), status["state"]!.ToString(), status["result"], status["progress"], status["error"]);
+
+        return await (Task<AudioTaskStatusResponse>)method.Invoke(service, [envelope, "Test", "out.wav", "AI"])!;
+    }
+
     private static JArray InvokeBuildClipArray(string[] s3Paths, float[]? timing)
     {
         MethodInfo method = typeof(AeroService).GetMethod("BuildClipArray", BindingFlags.NonPublic | BindingFlags.Static)
