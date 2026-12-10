@@ -5,6 +5,9 @@ using SIL.Transcriber.Services.Contracts;
 
 namespace SIL.Transcriber.Controllers;
 
+/// <summary>Error body for a failed Aero call: Aero's code (or ours) and the English message.</summary>
+public sealed record AeroErrorResponse(string Code, string Message);
+
 /// <summary>
 /// API to interact with Aero services
 /// </summary>
@@ -20,6 +23,10 @@ public class AeroController(AeroService service, ILoggerFactory loggerFactory, I
     private ObjectResult HandleError(Exception ex, string context)
     {
         Logger.LogError(ex, "Error in {Context}: {Message}", context, ex.Message);
+        // Aero errors carry a code the client localizes; message stays for logs and details.
+        if (ex is AeroApiException aero)
+            return StatusCode((int)(aero.StatusCode ?? System.Net.HttpStatusCode.InternalServerError),
+                new AeroErrorResponse(aero.Code, aero.Message));
         return ex is HttpRequestException httpEx && httpEx.StatusCode.HasValue
             ? StatusCode((int)httpEx.StatusCode.Value, ex.Message)
             : StatusCode(500, ex.Message);

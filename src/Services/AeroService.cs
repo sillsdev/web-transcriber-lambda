@@ -44,7 +44,7 @@ public class AeroService(
         if (!response.IsSuccessStatusCode)
         {
             Logger.LogError("Aero authentication failed: {Status} {Reason} - {Body}", response.StatusCode, response.ReasonPhrase, responseBody);
-            throw new HttpRequestException($"Aero authentication failed: {(int)response.StatusCode} {response.ReasonPhrase}: {responseBody}", null, response.StatusCode);
+            throw new AeroApiException(AeroApiException.AuthFailed, $"Aero authentication failed: {(int)response.StatusCode} {response.ReasonPhrase}: {responseBody}", response.StatusCode);
         }
         dynamic? x = JsonConvert.DeserializeObject(responseBody);
         return x?["access_token"] ?? "";
@@ -96,7 +96,7 @@ public class AeroService(
         if (!response.IsSuccessStatusCode)
         {
             //Logger.LogError("Aero API error [{Api}]: {Status} {Reason} - {Body}", api, response.StatusCode, response.ReasonPhrase, responseBody);
-            throw new HttpRequestException($"Aero API returned {(int)response.StatusCode} {response.ReasonPhrase}: {responseBody}", null, response.StatusCode);
+            throw AeroApiException.FromResponse(response.StatusCode, responseBody, $"Aero API returned {(int)response.StatusCode} {response.ReasonPhrase}");
         }
         dynamic? x = JsonConvert.DeserializeObject(responseBody);
         string? ret = x?[result]?.ToString();
@@ -168,7 +168,7 @@ public class AeroService(
         if (string.IsNullOrWhiteSpace(audioUrl))
         {
             Logger.LogError("{Label} result missing audio URL [{TaskId}]: {Json}", label, env.Task_id, env.Result);
-            throw new HttpRequestException($"{label} finished without returning audio.");
+            throw new AeroApiException(AeroApiException.NoAudio, $"{label} finished without returning audio.");
         }
 
         await FetchAndUploadAsync(audioUrl, outputFile, outputFolder);
@@ -205,7 +205,7 @@ public class AeroService(
         {
             Logger.LogError("Aero status check failed [{Service}/{TaskId}]: {Status} {Reason} - {Body}",
                service, TaskId, response.StatusCode, response.ReasonPhrase, body);
-            throw new HttpRequestException($"Aero status check for '{service}' returned {(int)response.StatusCode} {response.ReasonPhrase}: {body}", null, response.StatusCode);
+            throw AeroApiException.FromResponse(response.StatusCode, body, $"Aero status check for '{service}' returned {(int)response.StatusCode} {response.ReasonPhrase}");
         }
 
         if (string.IsNullOrWhiteSpace(body))
@@ -224,8 +224,8 @@ public class AeroService(
             {
                 string? err = json["error"]?["message"]?.ToString() ?? body;
                 Logger.LogError("Aero task failed [{Service}/{TaskId}]: {Body}", service, TaskId, body);
-                // Use HttpRequestException with no status parameter; controllers map exceptions to status codes
-                throw new HttpRequestException($"Aero task failed: {err}");
+                // No status: controllers report it as a 500. Clients look for the "Aero task failed" prefix.
+                throw new AeroApiException(AeroApiException.TaskFailed, $"Aero task failed: {err}");
             }
 
             JToken? result = json["result"] as JToken;
@@ -1034,6 +1034,43 @@ public class AeroService(
     public async Task<AudioTaskStatusResponse> AudioInfillingStatus(string taskId, string outputFile, string outputFolder)
     {
         return await AudioTaskStatus(await AudioInfillingStatus(taskId), "Audio infilling", outputFile, outputFolder);
+    }
+}
+/// <summary>
+/// An Aero call failed. Code is Aero's error code (NOT_FOUND, VALIDATION_ERROR, INTERNAL_ERROR,
+/// SERVICE_UNAVAILABLE...) or one of ours (TASK_FAILED, NO_AUDIO, AUTH_FAILED), so clients can
+/// show a localized message instead of the English text.
+/// </summary>
+public class AeroApiException(string code, string message, System.Net.HttpStatusCode? statusCode = null)
+    : HttpRequestException(message, null, statusCode)
+{
+    public const string TaskFailed = "TASK_FAILED";
+    public const string NoAudio = "NO_AUDIO";
+    public const string AuthFailed = "AUTH_FAILED";
+
+    public string Code { get; } = code;
+
+    /// <summary>Read Aero's { "code", "message" } error body; falls back to HTTP_{status}.</summary>
+    public static AeroApiException FromResponse(System.Net.HttpStatusCode statusCode, string body, string context)
+    {
+        string? code = null;
+        string? message = null;
+        try
+        {
+            if (JToken.Parse(body) is JObject json)
+            {
+                code = json["code"]?.Type == JTokenType.String ? json["code"]!.ToString() : null;
+                message = json["message"]?.Type == JTokenType.String ? json["message"]!.ToString() : null;
+            }
+        }
+        catch (JsonException)
+        {
+            // not JSON: keep the raw body as the message
+        }
+        return new AeroApiException(
+            string.IsNullOrWhiteSpace(code) ? $"HTTP_{(int)statusCode}" : code,
+            $"{context}: {(string.IsNullOrWhiteSpace(message) ? body : message)}",
+            statusCode);
     }
 }
 public class FileUrlRequest

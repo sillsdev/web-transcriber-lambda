@@ -290,6 +290,21 @@ public class AeroServiceTests
         Assert.Equal("""{"taskId":"t1","state":"STARTED","progress":{"completed":0,"total":1},"error":null,"message":null}""", json);
     }
 
+    [Theory]
+    [InlineData(404, """{ "code": "NOT_FOUND", "message": "Task not found" }""", "NOT_FOUND", "Task not found")]
+    [InlineData(503, """{ "code": "SERVICE_UNAVAILABLE", "message": "please retry." }""", "SERVICE_UNAVAILABLE", "please retry.")]
+    [InlineData(422, """{ "code": "VALIDATION_ERROR", "message": "Request validation failed", "details": [] }""", "VALIDATION_ERROR", "Request validation failed")]
+    [InlineData(502, "Bad Gateway", "HTTP_502", "Bad Gateway")]
+    [InlineData(500, """{ "message": "boom" }""", "HTTP_500", "boom")]
+    public void AeroApiException_FromResponse_ReadsAeroErrorBody(int status, string body, string code, string message)
+    {
+        AeroApiException ex = AeroApiException.FromResponse((System.Net.HttpStatusCode)status, body, "Aero status check");
+
+        Assert.Equal(code, ex.Code);
+        Assert.Equal($"Aero status check: {message}", ex.Message);
+        Assert.Equal((System.Net.HttpStatusCode)status, ex.StatusCode);
+    }
+
     private static async Task<AudioTaskStatusResponse> InvokeAudioTaskStatus(JObject status)
     {
         // Tasks that have not succeeded never touch the service's dependencies.
