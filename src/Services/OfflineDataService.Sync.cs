@@ -170,8 +170,18 @@ namespace SIL.Transcriber.Services
 
         //a table's rows as the import reads them: attribute values left as json (SyncApplyAttributes reads them)
         private static readonly JsonSerializerOptions SyncReadOptions = ((IJsonApiOptions)new JsonApiOptions()).SerializerReadOptions;
-        private static IList<ResourceObject> SyncReadRows(ZipArchiveEntry entry) =>
-            JsonSerializer.Deserialize<Document>(new StreamReader(entry.Open()).ReadToEnd(), SyncReadOptions)?.Data.ManyValue ?? [];
+        private static IList<ResourceObject> SyncReadRows(ZipArchiveEntry entry)
+        {
+            IList<ResourceObject> rows = JsonSerializer.Deserialize<Document>(new StreamReader(entry.Open()).ReadToEnd(), SyncReadOptions)?.Data.ManyValue ?? [];
+            //desktops before TT-7913 send a row made offline without an id - its offline id is only in the attribute
+            foreach (ResourceObject ro in rows.Where(r => string.IsNullOrEmpty(r.Id)))
+            {
+                string offlineId = GetAttributeId(ro, "offline-id", "offlineId");
+                if (offlineId != "" && !IsNumber(offlineId)) //a number would be taken for a server id
+                    ro.Id = offlineId;
+            }
+            return rows;
+        }
 
         private static bool SyncPropagates(Section section) =>
             section.PublishTo?.Contains(PublishDestinations.Keys.Propagate) ?? false;
@@ -506,6 +516,10 @@ namespace SIL.Transcriber.Services
                 IProperty fk = nav.ForeignKey.Properties[0];
                 PropertyInfo? fkInfo = fk.PropertyInfo;
                 string? rawId = row.Value.Data.SingleValue?.Id;
+                //a link to a row made offline, from a desktop that doesn't send its id (see SyncReadRows): not a cleared
+                //link, so the server's is kept - UpdateOfflineIds links the ones that have an offline id attribute
+                if (row.Value.Data.SingleValue != null && string.IsNullOrEmpty(rawId))
+                    continue;
                 if (onlyMissing)
                 {
                     if (rawId == null || int.TryParse(rawId, out _))

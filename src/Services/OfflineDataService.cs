@@ -2512,7 +2512,6 @@ namespace SIL.Transcriber.Services
             DateTime dtBail
         )
         {
-            IJsonApiOptions options = new JsonApiOptions();
             List<string> report = [];
             List<string> deleted = [];
             DateTime? getsourceDate = CheckSILTranscriber(archive);
@@ -2550,13 +2549,8 @@ namespace SIL.Transcriber.Services
                     bool relink = start > entries.Count;
                     ZipArchiveEntry entry = entries[(start - 1) % entries.Count];
                     string name = SyncTableName(entry);
-                    string? json = new StreamReader(entry.Open()).ReadToEnd();
-                    Document? doc = JsonSerializer.Deserialize<Document>(
-                        json,
-                        options.SerializerReadOptions
-                    );
-                    IList<ResourceObject>? lst = doc?.Data.ManyValue;
-                    if (doc == null || lst == null)
+                    IList<ResourceObject> lst = SyncReadRows(entry);
+                    if (lst.Count == 0)
                     {
                         start++;
                         continue;
