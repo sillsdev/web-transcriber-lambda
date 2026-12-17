@@ -260,8 +260,9 @@ public partial class OfflineDataServiceTests
             List<CopyProject> categoryMaps = [.. dbContext.Copyprojects.Where(cp => cp.Newprojid == mapKey && cp.Sourcetable == Tables.ArtifactCategorys)];
 
             Assert.True(importedCategories.Count == 1, $"categories: {string.Join(", ", dbContext.Artifactcategorys.Where(category => !category.Archived).Select(category => $"{category.Id}:{category.Categoryname}:{category.OrganizationId}"))}");
-            Assert.Single(categoryMaps);
-            Assert.Single(categoryMaps.Select(cp => cp.Newid).Distinct());
+            // the file's global "Duplicate Category" has no global here, so it maps to -1 (no category), not to an imported row
+            Assert.Single(categoryMaps, cp => cp.Newid > 0);
+            Assert.Contains(categoryMaps, cp => cp.Oldid == "12001" && cp.Newid == -1);
         }
     }
 
@@ -524,6 +525,14 @@ public partial class OfflineDataServiceTests
     private static byte[] CreateArchiveWithMedia(IServiceProvider serviceProvider,
         Func<Plan, Passage, List<Mediafile>> media,
         Func<Passage, List<Mediafile>, List<Mediareplacement>>? replacements,
+        params (string name, string contents)[] files) =>
+        CreateArchiveWithMedia(serviceProvider, media, replacements, null, files);
+
+    // ...and, when given, a C_artifactcategorys entry
+    private static byte[] CreateArchiveWithMedia(IServiceProvider serviceProvider,
+        Func<Plan, Passage, List<Mediafile>> media,
+        Func<Passage, List<Mediafile>, List<Mediareplacement>>? replacements,
+        List<Artifactcategory>? categories,
         params (string name, string contents)[] files)
     {
         Organization sourceOrganization = new() { Id = int.Parse(SourceOrganizationId), Name = "Archive Source Organization", Slug = "archive-source-organization" };
@@ -575,6 +584,8 @@ public partial class OfflineDataServiceTests
         {
             WriteEntry(archive, "SILTranscriber", DateTime.UtcNow.ToString("o"));
             AddJsonEntry(archive, "data/B_organizations.json", [sourceOrganization], serviceProvider);
+            if (categories != null)
+                AddJsonEntry(archive, "data/C_artifactcategorys.json", categories, serviceProvider);
             AddJsonEntry(archive, "data/D_projects.json", [sourceProject], serviceProvider);
             AddJsonEntry(archive, "data/E_plans.json", [sourcePlan], serviceProvider);
             AddJsonEntry(archive, "data/F_sections.json", [sourceSection], serviceProvider);
@@ -587,6 +598,57 @@ public partial class OfflineDataServiceTests
                 WriteEntry(archive, $"media/{fileName}", contents);
         }
         return stream.ToArray();
+    }
+
+    [Fact]
+    public async Task ProcessImportCopyFileAsync_GlobalCategoriesMapByNameToThisDatabase()
+    {
+        // global category ids differ between databases: the file's "scripture" is 3, here it is 5003,
+        // and here id 3 is an unrelated category. The file's global "biblestory" doesn't exist here at all.
+        await using ServiceProvider provider = BuildServiceProvider($"offline-import-global-categories-{Guid.NewGuid():N}");
+        int targetOrgId;
+        await using (AsyncServiceScope setupScope = provider.CreateAsyncScope())
+        {
+            AppDbContext dbContext = setupScope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await dbContext.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+            SeedLookupData(dbContext);
+            SeedCurrentUser(dbContext);
+            targetOrgId = SeedTargetOrganization(dbContext, "Import Target Global Categories");
+            dbContext.Artifactcategorys.AddRange(
+                new Artifactcategory { Id = 5003, Categoryname = "scripture", Resource = true, OrganizationId = null },
+                new Artifactcategory { Id = 3, Categoryname = "unrelated", Discussion = true, OrganizationId = null });
+            await dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        Artifactcategory fileScripture = new() { Id = 3, Categoryname = "scripture", Resource = true, OrganizationId = null };
+        Artifactcategory fileBiblestory = new() { Id = 1, Categoryname = "biblestory", Resource = true, OrganizationId = null };
+        byte[] archiveBytes;
+        await using (AsyncServiceScope archiveScope = provider.CreateAsyncScope())
+            archiveBytes = CreateArchiveWithMedia(archiveScope.ServiceProvider, (plan, passage) => [
+                new() { Id = 9901, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, ContentType = "audio/wav", OriginalFile = "scripture.wav", S3File = "scripture.wav",
+                    ArtifactCategoryId = fileScripture.Id, ArtifactCategory = fileScripture },
+                new() { Id = 9902, Plan = plan, PlanId = plan.Id, Passage = passage, PassageId = passage.Id, ContentType = "audio/wav", OriginalFile = "story.wav", S3File = "story.wav",
+                    ArtifactCategoryId = fileBiblestory.Id, ArtifactCategory = fileBiblestory },
+            ], null, [fileScripture, fileBiblestory], ("scripture.wav", "scripture"), ("story.wav", "story"));
+
+        await using (AsyncServiceScope importScope = provider.CreateAsyncScope())
+        {
+            OfflineDataService service = (OfflineDataService)importScope.ServiceProvider.GetRequiredService<IOfflineDataService>();
+            using ZipArchive archive = OpenArchive(archiveBytes);
+            Fileresponse response = await service.ProcessImportCopyFileAsync(archive, targetOrgId, "global-categories.ptf", 0, "global-categories");
+            Assert.True(response.Status == HttpStatusCode.OK, response.Message);
+        }
+
+        await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
+        AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Plan imported = db.Plans.Single(p => p.Project.OrganizationId == targetOrgId);
+        Mediafile scripture = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "scripture.wav");
+        Mediafile story = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "story.wav");
+        Assert.Equal(5003, scripture.ArtifactCategoryId);
+        Assert.Single(db.Artifactcategorys, c => c.Categoryname == "scripture");
+        // a global missing here leaves the recording uncategorized - not the unrelated local category with the file's id
+        Assert.Null(story.ArtifactCategoryId);
+        Assert.DoesNotContain(db.Artifactcategorys, c => c.Categoryname == "biblestory");
     }
 
     [Fact]

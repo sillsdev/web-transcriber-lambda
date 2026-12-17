@@ -699,13 +699,22 @@ namespace SIL.Transcriber.Repositories
             HttpContext?.SetFP("publish");
             Passage? passage = dbContext.PassagesData.SingleOrDefault(p => p.Id == (m.PassageId ?? 0));
             Plan plan = PlanRepository.GetWithProject(m.Plan?.Id ?? m.PlanId) ?? throw new Exception("no plan");
-            bible ??= PlanRepository.Bible(plan) ?? throw new Exception("no bible");
+            bool toAkuo = PublishDestinations.ToAkuo(publishTo);
+            bible ??= PlanRepository.Bible(plan);
+            if (toAkuo)
+            {
+                if (bible == null)
+                    throw new Exception("no bible");
+                if (string.IsNullOrWhiteSpace(bible.BibleId))
+                    throw new Exception("no bibleid");
+            }
             sr ??= passage != null ? GetSharedResource(passage) : null;
             if (sr == null && passage != null &&
                 ((passage.Passagetype?.IsNote() ?? false) || (passage.Passagetype is null && PublishDestinations.AsSharedResource(publishTo))))
                 sr = CreateSharedResource(m, passage, plan);
 
-            QueuePublish(m, publishTo, passage, bible, sr, plan);
+            if (toAkuo)
+                QueuePublish(m, publishTo, passage, bible, sr, plan);
             m.ReadyToShare = true;
             m.PublishTo = publishTo;
             m.DateUpdated = DateTime.UtcNow;
