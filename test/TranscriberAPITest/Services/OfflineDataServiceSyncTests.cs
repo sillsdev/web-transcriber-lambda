@@ -1384,6 +1384,84 @@ public partial class OfflineDataServiceTests
         Assert.Equal(db.Mediafiles.Single(m => m.OfflineId == "mf-term").Id, kt.MediafileId);
     }
 
+    //the file as desktops before TT-7913 write it: a row made offline has no id, only its offline-id attribute, and
+    //a link to one has no id
+    private static byte[] WithoutOfflineIds(byte[] file)
+    {
+        using MemoryStream stream = new();
+        stream.Write(file);
+        using (ZipArchive zip = new(stream, ZipArchiveMode.Update, true))
+        {
+            foreach (ZipArchiveEntry entry in zip.Entries.Where(e => e.FullName.StartsWith("data/")).ToList())
+            {
+                string name = entry.FullName;
+                JObject doc;
+                using (StreamReader reader = new(entry.Open()))
+                    doc = JObject.Parse(reader.ReadToEnd());
+                foreach (JObject row in doc["data"]!.Cast<JObject>())
+                {
+                    if (!int.TryParse((string?)row["id"], out _))
+                    {
+                        row["attributes"]!["offline-id"] = row["id"];
+                        row.Remove("id");
+                    }
+                    foreach (JObject link in (row["relationships"] as JObject)?.Properties().Select(p => p.Value["data"]).OfType<JObject>() ?? [])
+                        if (!int.TryParse((string?)link["id"], out _))
+                            link.Remove("id");
+                }
+                entry.Delete();
+                WriteEntry(zip, name, doc.ToString());
+            }
+        }
+        return stream.ToArray();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImportSync_RowsWithoutIds_AreKnownByTheirOfflineIdAttribute(bool stopEachRow)
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        byte[] file = WithoutOfflineIds(SpeakerAndTermFile());
+
+        List<Fileresponse> first = await ImportSync(provider, file, 43, setup: stopEachRow ? NoTime : null);
+        List<Fileresponse> again = await ImportSync(provider, file, 43, setup: stopEachRow ? NoTime : null);
+
+        Assert.Equal(HttpStatusCode.OK, first[^1].Status);
+        Assert.Equal(HttpStatusCode.OK, again[^1].Status);
+        Intellectualproperty ip = Assert.Single(db.IntellectualPropertys.AsNoTracking());
+        Orgkeytermtarget kt = Assert.Single(db.Orgkeytermtargets.AsNoTracking());
+        Assert.Equal("ip-1", ip.OfflineId);
+        Assert.Equal("kt-1", kt.OfflineId);
+        Assert.Equal(3, db.Mediafiles.AsNoTracking().Count());
+        Assert.Equal(db.Mediafiles.Single(m => m.OfflineId == "mf-speaker").Id, ip.ReleaseMediafileId);
+        Assert.Equal(db.Mediafiles.Single(m => m.OfflineId == "mf-term").Id, kt.MediafileId);
+    }
+
+    [Fact]
+    public async Task ImportSync_LinkWithoutAnId_LeavesTheServersLink()
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Mediafiles.Add(new Mediafile { Id = 48, PlanId = 44, OriginalFile = "source.mp3" });
+        db.Mediafiles.Add(new Mediafile { Id = 49, PlanId = 44, OriginalFile = "take.mp3", SourceMediaId = 48 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        List<Fileresponse> responses = await ImportSync(provider, WithoutOfflineIds(ProjectFile(
+            ("H_mediafiles", [Row("mediafiles", "49", new { transcription = "changed" }, new() { ["source-media"] = "mf-offline" })]))), 43);
+
+        Assert.Equal(HttpStatusCode.OK, responses[^1].Status);
+        Mediafile take = db.Mediafiles.AsNoTracking().Single(m => m.Id == 49);
+        Assert.Equal("changed", take.Transcription);
+        Assert.Equal(48, take.SourceMediaId);
+    }
+
     //the desktop drops its offline copy of a row when the row comes back in its next data-changes pull. That pull
     //leaves out the client's own saves (same user and x-fp), so everything the sync wrote must not look like one
     [Fact]
