@@ -112,6 +112,8 @@ namespace SIL.Transcriber.Services
                     Logger.LogInformation("new token newer than saved token");
                     _ = dbContext.Paratexttokens.Update(savedToken);
                     _ = dbContext.SaveChanges();
+                    //return the tracked row, so a later refresh updates it instead of inserting a new one
+                    tokenFromAuth0.ParatextTokens = savedToken;
                     //_ = TokenHistoryRepo.Create(new(currentUser.Id, savedToken.AccessToken, savedToken.RefreshToken, "From Login"));
                 }
                 else
@@ -508,6 +510,17 @@ namespace SIL.Transcriber.Services
             );
         }
 
+        private void ClearRefreshToken(ParatextToken token)
+        {
+            //keep the access token: ParatextLogin compares its issued-at time with the next Auth0 token
+            token.RefreshToken = "";
+            if (token.Id > 0)
+            {
+                _ = dbContext.Paratexttokens.Update(token);
+                _ = dbContext.SaveChanges();
+            }
+        }
+
         private async Task<UserSecret> RefreshAccessTokenAsync(UserSecret userSecret)
         {
             _ = VerifyUserSecret(userSecret);
@@ -537,6 +550,19 @@ namespace SIL.Transcriber.Services
             if (!response.IsSuccessStatusCode)
             {
                 Logger.LogError("Paratext refresh failed: status={status} reason={reason} body={body}", response.StatusCode, response.ReasonPhrase, responseJson);
+                string? error = null;
+                try
+                {
+                    error = (string?)JObject.Parse(responseJson)["error"];
+                }
+                catch (Exception) { /* not json */ }
+                if (error == "invalid_grant")
+                {
+                    //The registry says the refresh token is expired or revoked: the connection has ended.
+                    //Don't retry with it; the user must go through the Paratext login again.
+                    ClearRefreshToken(userSecret.ParatextTokens);
+                    throw new SecurityException("401 RefreshTokenInvalid.  Login again with Paratext connection.");
+                }
                 response.EnsureSuccessStatusCode();
             }
 
@@ -546,7 +572,10 @@ namespace SIL.Transcriber.Services
             //requestObj["client_secret"] = "XXX";
             //TokenHistoryRepo.Create(new(userSecret.ParatextTokens.UserId, (string?)responseObj ["access_token"], (string?)responseObj ["refresh_token"] ?? "", requestObj.ToString(), response.ReasonPhrase + responseObj));
             if (responseObj?.Count > 0 && (responseObj["error_description"]?.ToString()?.Contains("refresh token") ?? false))
-                throw new SecurityException("401 RefreshTokenInvalid.  Expected on Dev and QA.  Login again with Paratext connection.");
+            {
+                ClearRefreshToken(userSecret.ParatextTokens);
+                throw new SecurityException("401 RefreshTokenInvalid.  Login again with Paratext connection.");
+            }
 
             userSecret.ParatextTokens.AccessToken = (string?)responseObj?["access_token"] ?? "";
             userSecret.ParatextTokens.RefreshToken = (string?)responseObj?["refresh_token"] ?? "";
