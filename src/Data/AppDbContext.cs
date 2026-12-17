@@ -106,6 +106,13 @@ namespace SIL.Transcriber.Data
 
             DefineRelationships(builder);
             DefineLastModifiedByUser(builder);
+            IgnoreColumnsMissingFromViews(builder);
+        }
+
+        // BaseModel properties that a view-backed model inherits but its view doesn't expose.
+        private static void IgnoreColumnsMissingFromViews(ModelBuilder builder)
+        {
+            _ = builder.Entity<Statehistory>().Ignore(h => h.OfflineId);
         }
 
         /* On Plan Patch:
