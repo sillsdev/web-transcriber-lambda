@@ -1035,7 +1035,8 @@ namespace SIL.Transcriber.Services
         }
         public Fileresponse ExportProjectPTF(int projectId, int start)
         {
-            const int LAST_ADD = 26;
+            const int LAST_ADD = 27;
+            const int REFERENCE_TEXTS = 26;
             const string ext = ".ptf";
             int startNext = start;
             //give myself 15 seconds to get as much as I can...
@@ -1630,6 +1631,18 @@ namespace SIL.Transcriber.Services
                              () => orgBibles.ToList()
                         ))
                         break;
+                    //Reference Text chapters can take several calls; each call adds the ones still missing
+                    if (startNext <= REFERENCE_TEXTS)
+                    {
+                        if (DateTime.Now > dtBail && startNext != start)
+                            break;
+                        List<(string, string, int)> chapters = ReferenceTextChapters.Files(
+                            project.DefaultParams,
+                            passages.Select(p => new { p.Book, p.Reference }).ToList().Select(p => (p.Book, p.Reference)));
+                        if (!AddReferenceTextChapters(zipArchive, chapters, dtBail))
+                            break;
+                        startNext++;
+                    }
                     //Now I need the media list of just those files to download...
                     //pick just the highest version media per passage (vernacular only) for eaf (TODO: what about bt?!)
                     //IQueryable<Mediafile> vernmediafiles =
