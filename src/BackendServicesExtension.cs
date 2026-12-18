@@ -1,6 +1,7 @@
 using Amazon.S3;
 using Amazon.SQS;
 using JsonApiDotNetCore.Configuration;
+using JsonApiDotNetCore.Middleware;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ using SIL.Transcriber.Data;
 using SIL.Transcriber.Repositories;
 using SIL.Transcriber.Services;
 using SIL.Transcriber.Services.Contracts;
+using SIL.Transcriber.Utility;
 using Swashbuckle.AspNetCore.SwaggerGen;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
@@ -68,6 +70,8 @@ namespace SIL.Transcriber
                 },
                 discovery => discovery.AddCurrentAssembly()
             );
+            // Registered after AddJsonApi so it replaces the library's handler.
+            services.AddSingleton<IExceptionHandler, StatusLoggingExceptionHandler>();
             services.RegisterRepositories();
             services.RegisterServices();
             services.AddSingleton<IS3Service, S3Service>();

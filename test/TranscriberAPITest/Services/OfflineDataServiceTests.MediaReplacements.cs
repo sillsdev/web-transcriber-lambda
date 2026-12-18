@@ -136,8 +136,8 @@ public partial class OfflineDataServiceTests
 
         await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
         AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
-        Plan copiedPlan = db.Plans.Single(p => p.Project.OrganizationId == fixture.OrganizationId && p.Id != 3202);
-        Passage copiedPassage = db.Passages.Single(p => p.Section.PlanId == copiedPlan.Id && p.Title == "Primary Passage");
+        Plan copiedPlan = db.PlansData.Single(p => p.Project.OrganizationId == fixture.OrganizationId && p.Id != 3202);
+        Passage copiedPassage = db.PassagesData.Single(p => p.Section != null && p.Section.PlanId == copiedPlan.Id && p.Title == "Primary Passage");
         Mediafile copiedReplacement = db.Mediafiles.Single(m => m.PlanId == copiedPlan.Id && m.OriginalFile == "replacement.wav");
         Mediafile copiedOutput = db.Mediafiles.Single(m => m.PlanId == copiedPlan.Id && m.OriginalFile == "output.wav");
 
@@ -196,8 +196,8 @@ public partial class OfflineDataServiceTests
 
         await using AsyncServiceScope assertScope = provider.CreateAsyncScope();
         AppDbContext db = assertScope.ServiceProvider.GetRequiredService<AppDbContext>();
-        Plan imported = db.Plans.Single(p => p.Project.OrganizationId == targetOrgId);
-        Passage importedPassage = db.Passages.Single(p => p.Section.PlanId == imported.Id);
+        Plan imported = db.PlansData.Single(p => p.Project.OrganizationId == targetOrgId);
+        Passage importedPassage = db.PassagesData.Single(p => p.Section != null &&p.Section.PlanId == imported.Id);
         Mediafile replacement = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "replacement.wav");
         Mediafile output = db.Mediafiles.Single(m => m.PlanId == imported.Id && m.OriginalFile == "output.wav");
 

@@ -1462,6 +1462,48 @@ public partial class OfflineDataServiceTests
         Assert.Equal(48, take.SourceMediaId);
     }
 
+    //offline: transcribe the vernacular (recorded online, or offline too), record a phrase back translation of it,
+    //transcribe that. The web shows a back translation only when it's linked to its vernacular recording
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImportSync_PhraseBackTranslation_IsAddedWithItsTranscription(bool vernacularMadeOffline)
+    {
+        (ServiceProvider provider, AsyncServiceScope scope, AppDbContext db) = await SyncProvider();
+        await using ServiceProvider _p = provider;
+        await using AsyncServiceScope _s = scope;
+        SeedSyncProject(db);
+        db.Artifacttypes.Add(new Artifacttype { Id = 90, Typename = "backtranslation" });
+        if (!vernacularMadeOffline)
+            db.Mediafiles.Add(new Mediafile { Id = 48, PlanId = 44, PassageId = 46, VersionNumber = 1, OriginalFile = "vern.mp3", S3File = "vern.mp3" });
+        string vernId = vernacularMadeOffline ? "mf-vern" : "48";
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        static Dictionary<string, object?> Attributes(string file, string transcription, string sourceOfflineId = "") => new()
+        {
+            ["version-number"] = 1, ["eaf-url"] = "", ["audio-url"] = "media/" + file, ["s3file"] = "", ["duration"] = 3,
+            ["content-type"] = "audio/mpeg", ["audio-quality"] = "", ["text-quality"] = "", ["transcription"] = transcription,
+            ["original-file"] = file, ["filesize"] = 1234, ["position"] = 0, ["segments"] = "{}", ["languagebcp47"] = "English|en",
+            ["link"] = false, ["ready-to-share"] = false, ["publish-to"] = "{}", ["performed-by"] = "Speaker",
+            ["source-segments"] = "{\"start\":0,\"end\":3.2}", ["source-media-offline-id"] = sourceOfflineId, ["transcriptionstate"] = "transcribed",
+            ["topic"] = "", ["last-modified-by"] = -1, ["resource-passage-id"] = -1,
+        };
+
+        List<Fileresponse> calls = await ImportSync(provider, WithoutOfflineIds(ProjectFile(
+            ("H_mediafiles", [
+                Row("mediafiles", "mf-pbt", Attributes("pbt1.mp3", "the beginning", vernacularMadeOffline ? vernId : ""), new() { ["plan"] = "44", ["passage"] = "46",
+                    ["artifact-type"] = "90", ["source-media"] = vernId, ["recordedby-user"] = "1", ["last-modified-by-user"] = "1" }),
+                Row("mediafiles", vernId, Attributes("vern.mp3", "vernacular"), new() { ["plan"] = "44", ["passage"] = "46", ["artifact-type"] = null })]))), 43);
+
+        Assert.True(calls[^1].Status == HttpStatusCode.OK, calls[^1].Message);
+        Mediafile vern = db.Mediafiles.AsNoTracking().Single(m => m.ArtifactTypeId == null);
+        Assert.Equal("vernacular", vern.Transcription);
+        Mediafile pbt = db.Mediafiles.AsNoTracking().Single(m => m.ArtifactTypeId == 90);
+        Assert.Equal("the beginning", pbt.Transcription);
+        Assert.Equal(46, pbt.PassageId);
+        Assert.Equal(vern.Id, pbt.SourceMediaId);
+        Assert.False(pbt.Archived);
+    }
+
     //the desktop drops its offline copy of a row when the row comes back in its next data-changes pull. That pull
     //leaves out the client's own saves (same user and x-fp), so everything the sync wrote must not look like one
     [Fact]
